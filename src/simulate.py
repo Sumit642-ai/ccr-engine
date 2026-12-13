@@ -64,8 +64,8 @@ def simulate_fx_gbm(spot: float, r_inr: np.ndarray, r_usd: float, sigma_fx: floa
     return spot * np.exp(cum_log)                         # exp(0) = 1, so column 0 is exactly spot
 
 
-def vasicek_zcb(r_t: float | np.ndarray, t: float, T: float, a: float, b: float,
-                sigma: float) -> float | np.ndarray:
+def vasicek_zcb(r_t: float | np.ndarray, t: float | np.ndarray, T: float | np.ndarray,
+                a: float, b: float, sigma: float) -> float | np.ndarray:
     """Price at time t of a zero-coupon bond paying 1 rupee at time T, if the short rate is r_t.
 
     This is what 1 rupee at T is worth today under the Vasicek model; it is the discount factor
