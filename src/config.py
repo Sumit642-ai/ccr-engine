@@ -44,11 +44,16 @@ TRADES: dict[str, dict[str, Any]] = {
 }
 
 # --------------------------------------------------------------- counterparty
+CREDIT_SPREAD: float = 0.0250      # 250 bp a year, BBB
+RECOVERY: float = 0.40
+LGD: float = 1.0 - RECOVERY        # loss given default = 60%
+WWR_BETAS: list[float] = [-1.0, -0.5, 0.0, 0.5, 1.0]   # wrong-way-risk strengths (0 = independent)
+
 COUNTERPARTY: dict[str, Any] = {
     "rating": "BBB",
-    "credit_spread": 0.0250,  # 250 bp
-    "recovery": 0.40,
-    "lgd": 0.60,              # loss given default = 1 - recovery
+    "credit_spread": CREDIT_SPREAD,
+    "recovery": RECOVERY,
+    "lgd": LGD,
 }
 
 # ------------------------------------------------------------------------ CSA
