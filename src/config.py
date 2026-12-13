@@ -6,6 +6,7 @@ Trades are from the BANK's point of view.
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from typing import Any
 
 CRORE: float = 1e7  # rupees per crore
@@ -56,3 +57,31 @@ CSA: dict[str, Any] = {
     "mta": 1 * CRORE,         # minimum transfer amount
     "mpor_days": 10,          # margin period of risk, business days
 }
+
+
+# ----------------------------------------------------------------- simulation
+@dataclass(frozen=True)
+class SimulationConfig:
+    """Settings for the Monte Carlo simulation of INR rates and USD/INR.
+
+    ALL model parameters below are PLACEHOLDERS, to be calibrated to market data later.
+    """
+    n_paths: int = 10_000        # number of scenarios
+    horizon: float = 10.0        # years simulated (longest trade is 10y)
+    dt: float = 1 / 12           # time step in years (monthly)
+    seed: int = 42               # random seed so results are reproducible
+    # Vasicek short-rate model: dr = a (b - r) dt + sigma dW      (PLACEHOLDERS)
+    r0: float = 0.07             # starting INR short rate
+    a: float = 0.15              # speed of mean reversion
+    b: float = 0.07              # long-run level the rate is pulled towards
+    sigma: float = 0.01          # rate volatility (absolute, 1% a year)
+    # FX: GBM for USD/INR                                         (PLACEHOLDERS)
+    spot: float = SPOT_USDINR    # reuses the placeholder spot above
+    sigma_fx: float = 0.05       # FX volatility (5% a year)
+    r_usd: float = R_USD         # flat USD rate, reuses the market input above
+    rho: float = 0.2             # correlation between rate shocks and FX shocks
+
+    @property
+    def n_steps(self) -> int:
+        """Number of time steps in the horizon (120 for 10 years monthly)."""
+        return int(round(self.horizon / self.dt))
