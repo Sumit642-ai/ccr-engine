@@ -31,49 +31,63 @@ def stochastic_discount(rates: np.ndarray, times: np.ndarray) -> np.ndarray:
     return np.exp(-integral)
 
 
+def _index_of(times: np.ndarray, targets: np.ndarray | float) -> np.ndarray:
+    """Positions of the given dates inside the (sorted) time grid; error if a date is not on the grid."""
+    targets = np.asarray(targets, dtype=float)
+    idx = np.searchsorted(times, targets - 1e-9)
+    if np.any(idx >= len(times)) or not np.allclose(times[np.minimum(idx, len(times) - 1)], targets, atol=1e-9):
+        raise ValueError("payment and reset dates must lie on the simulation grid")
+    return idx
+
+
 def swap_values_on_grid(trade: dict[str, Any], times: np.ndarray, rates: np.ndarray,
                         a: float, b: float, sigma: float) -> np.ndarray:
-    """Value of an interest rate swap for the bank on every path and every date. Shape (n_paths, n_times).
+    """Value of an interest rate swap for the bank on every path and every grid date. Shape (n_paths, n_times).
 
     Fixed leg: the coupons still to be paid after t, each discounted with the Vasicek bond price P(t, t_i).
     Floating leg: the next floating coupon was already fixed at the last reset date (simple rate
     L = (1/P(t_reset, t_reset + tau) - 1) / tau), so it pays N*(1 + L*tau) at t_next (coupon plus the
     notional it is "re-lent"); after that the leg is a par floater. Floating leg value:
         N*(1 + L*tau)*P(t, t_next) - N*P(t, T_n)
-    (the second term strips out the notional that would be repaid at maturity). Values are measured just after any payment on a payment date, and are exactly 0 from maturity on
-    (nothing left to pay). Bank paying fixed gains when floating > fixed (sign flips for receive-fixed).
+    (the second term strips out the notional that would be repaid at maturity).
+    Bank paying fixed gains when floating > fixed (sign flips for receive-fixed).
+
+    Conventions: on an interior payment date the value is measured just AFTER that payment. On the
+    final (maturity) date the value is the final net coupon, N*tau*(L - K) for pay-fixed, i.e. just
+    BEFORE it settles. After maturity the value is 0. The grid may be uneven (lookback dates between
+    the monthly dates); the payment dates, being on the monthly grid, are looked up by value.
     """
     n_paths, n_times = rates.shape
-    dt = float(times[1] - times[0])
     freq = int(trade.get("freq", 2))
-    step = int(round(1.0 / (freq * dt)))                 # grid steps between payments (6 for monthly, semi-annual)
-    if not np.isclose(step * freq * dt, 1.0):
-        raise ValueError("time step must divide the payment period exactly")
+    tau = 1.0 / freq
     n_pay = int(round(trade["maturity"] * freq))
-    end = n_pay * step                                   # grid index of maturity
-    if end > n_times - 1:
+    pay_times = tau * np.arange(1, n_pay + 1)
+    if pay_times[-1] > times[-1] + 1e-9:
         raise ValueError("simulation horizon is shorter than the swap maturity")
-    tau = step * dt
+    pay_idx = _index_of(times, pay_times)
+    end = int(pay_idx[-1])                               # grid position of maturity
+    n_live = end + 1                                     # dates up to and including maturity
+    t_live, r_live = times[:n_live], rates[:, :n_live]
     notional, fixed_rate = trade["notional"], trade["fixed_rate"]
-    live_t, live_r = times[:end], rates[:, :end]         # dates strictly before maturity
 
-    # Fixed leg: every coupon i is still to come for all dates before it
-    fixed_pv = np.zeros((n_paths, end))
-    for i in range(1, n_pay + 1):
-        j = i * step
-        fixed_pv[:, :j] += notional * fixed_rate * tau * vasicek_zcb(rates[:, :j], times[:j], times[j], a, b, sigma)
+    # Fixed leg: coupon j is still to come on every date strictly before it (and on the final date itself)
+    fixed_pv = np.zeros((n_paths, n_live))
+    for j in pay_idx:
+        upto = j + 1 if j == end else j
+        fixed_pv[:, :upto] += notional * fixed_rate * tau * vasicek_zcb(rates[:, :upto], times[:upto], times[j], a, b, sigma)
 
-    # Floating leg: the rate L was fixed at the last reset date (the latest payment date <= t)
-    reset_idx = (np.arange(end) // step) * step
-    next_idx = reset_idx + step
-    p_reset = vasicek_zcb(rates[:, reset_idx], times[reset_idx], times[next_idx], a, b, sigma)
+    # Floating leg: L was fixed at the last reset date = latest payment date <= t (T - tau on the final date)
+    n_reset = np.minimum(np.floor(t_live / tau + 1e-9).astype(int), n_pay - 1)
+    reset_t = n_reset * tau
+    next_t = reset_t + tau
+    p_reset = vasicek_zcb(rates[:, _index_of(times, reset_t)], reset_t, next_t, a, b, sigma)
     libor = (1.0 / p_reset - 1.0) / tau
-    p_next = vasicek_zcb(live_r, live_t, times[next_idx], a, b, sigma)
-    p_end = vasicek_zcb(live_r, live_t, times[end], a, b, sigma)
+    p_next = vasicek_zcb(r_live, t_live, next_t, a, b, sigma)
+    p_end = vasicek_zcb(r_live, t_live, times[end], a, b, sigma)
     float_pv = notional * ((1.0 + libor * tau) * p_next - p_end)
 
     values = np.zeros((n_paths, n_times))
-    values[:, :end] = (float_pv - fixed_pv) if trade["pay_fixed"] else (fixed_pv - float_pv)
+    values[:, :n_live] = (float_pv - fixed_pv) if trade["pay_fixed"] else (fixed_pv - float_pv)
     return values
 
 
@@ -85,11 +99,12 @@ def fx_forward_values_on_grid(trade: dict[str, Any], times: np.ndarray, rates: n
     Buying USD forward: we will receive N dollars (worth N * S_t today, discounted at the USD rate)
     and pay N * K rupees (discounted with the simulated INR bond price P(t, T)):
         value = N * (S_t * exp(-r_usd * (T - t)) - K * P_inr(t, T)),  sign flipped if selling.
-    From maturity on the trade has settled, so its value is 0.
+    On the maturity date the value is the final payoff N * (S_T - K), just before settlement; after
+    maturity the trade has settled and its value is 0.
     """
     n_paths, n_times = rates.shape
     maturity = trade["maturity"]
-    alive = times < maturity - 1e-9
+    alive = times <= maturity + 1e-9
     t = times[alive]
     p_inr = vasicek_zcb(rates[:, alive], t, maturity, a, b, sigma)
     value = trade["notional_usd"] * (fx[:, alive] * np.exp(-r_usd * (maturity - t)) - trade["strike"] * p_inr)

@@ -38,18 +38,21 @@ def expected_discounted_value(trade: dict, t: float) -> float:
     """What E[D(0,t) * V(t)] must equal, in closed form, from today's Vasicek curve.
 
     Value plus cash already paid is a martingale, so E[D(0,t)V(t)] = PV today of the cash flows
-    that come AFTER t. Fixed coupons: N*K*tau*P(0,t_i). Floating coupons: by replication their PV
-    telescopes to N*(P(0, t_reset) - P(0, T_n)). An FX forward has no cash flow before maturity,
-    so this is just V(0). Everything is 0 once the trade has matured.
+    that come AFTER t (on interior payment dates the coupon due that day has just been paid; on the
+    maturity date the final coupon is still in the value). Fixed coupons: N*K*tau*P(0,t_i). Floating
+    coupons: by replication their PV telescopes to N*(P(0, t_reset) - P(0, T_n)). An FX forward has no
+    cash flow before maturity, so this is just V(0). Everything is 0 once the trade has matured.
     """
-    if t >= trade["maturity"] - 1e-9:
+    if t > trade["maturity"] + 1e-9:
         return 0.0
     if trade["type"] == "FXFWD":
         return value_today(trade)
     tau = 1 / trade["freq"]
     n = int(round(trade["maturity"] * trade["freq"]))
-    t_reset = np.floor(t / tau + 1e-9) * tau
-    fixed = trade["notional"] * trade["fixed_rate"] * tau * sum(p0(i * tau) for i in range(1, n + 1) if i * tau > t + 1e-9)
+    final = t >= trade["maturity"] - 1e-9
+    t_reset = trade["maturity"] - tau if final else np.floor(t / tau + 1e-9) * tau
+    fixed = trade["notional"] * trade["fixed_rate"] * tau * sum(
+        p0(i * tau) for i in range(1, n + 1) if (i * tau >= t - 1e-9 if final else i * tau > t + 1e-9))
     floating = trade["notional"] * (p0(t_reset) - p0(trade["maturity"]))
     return floating - fixed if trade["pay_fixed"] else fixed - floating
 
@@ -77,21 +80,37 @@ def test_t0_every_path_same_and_equals_vasicek_price(revalued):
         assert values[0, 0, j] == pytest.approx(value_today(trade), abs=1.0)   # within 1 rupee
 
 
-def test_zero_after_maturity(sim, revalued):
+def test_zero_only_after_maturity(sim, revalued):
     values, _ = revalued
     for j, trade in enumerate(config.TRADES.values()):
-        after = sim["time"] >= trade["maturity"] - 1e-9
-        assert after.any()
-        assert np.all(values[:, after, j] == 0.0)
-        assert np.any(values[:, ~after, j] != 0.0)                 # and alive before
+        after = sim["time"] > trade["maturity"] + 1e-9
+        assert after.any() or trade["maturity"] >= sim["time"][-1]
+        assert np.all(values[:, after, j] == 0.0)                  # settled: nothing left
+        on_date = np.isclose(sim["time"], trade["maturity"])
+        assert np.any(values[:, on_date, j] != 0.0)                # but the final payoff is kept on the date
 
 
-def test_swap_at_maturity_is_zero(sim):
+def test_swap_on_final_date_is_final_net_coupon(sim):
     for tid in ("T1", "T2", "T3"):
         trade = config.TRADES[tid]
         v = swap_values_on_grid(trade, sim["time"], sim["rates"], *PARAMS)
+        k_end = int(round(trade["maturity"] / CFG.dt))
+        k_reset = k_end - 6                                          # last reset date = T - 0.5y
+        libor = (1 / vasicek_zcb(sim["rates"][:, k_reset], sim["time"][k_reset], sim["time"][k_end], *PARAMS) - 1) / 0.5
+        coupon = trade["notional"] * 0.5 * (libor - trade["fixed_rate"])  # float minus fixed, bank pays fixed
+        expected = coupon if trade["pay_fixed"] else -coupon
+        np.testing.assert_allclose(v[:, k_end], expected, rtol=0, atol=0.01)
+        assert np.abs(v[:, k_end]).max() > 1.0                       # genuinely non-zero
+
+
+def test_fx_forward_on_maturity_is_final_payoff(sim):
+    for tid in ("T4", "T5"):
+        trade = config.TRADES[tid]
+        v = fx_forward_values_on_grid(trade, sim["time"], sim["rates"], sim["fx"], CFG.r_usd, *PARAMS)
         k = int(round(trade["maturity"] / CFG.dt))
-        assert np.abs(v[:, k]).max() < 1.0                          # < 1 rupee on 100 crore
+        payoff = trade["notional_usd"] * (sim["fx"][:, k] - trade["strike"])
+        expected = payoff if trade["buy_usd"] else -payoff
+        np.testing.assert_allclose(v[:, k], expected, rtol=0, atol=0.01)
 
 
 def test_swap_just_after_a_payment_equals_par_floater_less_fixed(sim):
@@ -159,7 +178,7 @@ def all_trade_values(sim) -> dict:
     return out
 
 
-@pytest.mark.parametrize("t_years", [0.5, 1.0, 2.0, 4.0])
+@pytest.mark.parametrize("t_years", [0.5, 1.0, 2.0, 3.0, 4.0, 10.0])
 def test_martingale_discounted_value(sim, all_trade_values, t_years):
     """E[D(0,t) V(t)] equals the closed-form expectation, within 4 Monte Carlo standard errors.
 

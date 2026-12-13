@@ -105,3 +105,42 @@ def test_same_seed_gives_identical_paths():
     assert np.array_equal(a["rates"], b["rates"]) and np.array_equal(a["fx"], b["fx"])
     c = simulate_all(replace(CFG, n_paths=500, seed=7))
     assert not np.array_equal(a["rates"], c["rates"])
+
+
+# ------------------------------------------------------------- lookback / union grid
+MPOR = 10 / 252
+
+
+def test_build_time_grid_without_mpor_is_monthly():
+    from src.simulate import build_time_grid
+    times, main_idx, look_idx = build_time_grid(10.0, 1 / 12, 0.0)
+    assert len(times) == 121 and np.array_equal(main_idx, look_idx) and np.array_equal(main_idx, np.arange(121))
+
+
+def test_build_time_grid_with_mpor_adds_lookback_dates():
+    from src.simulate import build_time_grid
+    times, main_idx, look_idx = build_time_grid(10.0, 1 / 12, MPOR)
+    assert len(times) == 241                                   # 121 monthly + 120 lookbacks (t=0 has none)
+    assert np.all(np.diff(times) > 0)                          # sorted, no duplicates
+    assert np.allclose(times[main_idx], np.arange(121) / 12)   # monthly dates are all still there
+    assert np.allclose(times[main_idx[1:]] - times[look_idx[1:]], MPOR)   # lookback = exactly one MPOR earlier
+    assert look_idx[0] == main_idx[0] == 0
+
+
+def test_simulate_vasicek_uneven_steps_match_even_steps_when_equal():
+    z = np.random.default_rng(1).standard_normal((50, 12))
+    even = simulate_vasicek(0.07, 0.15, 0.07, 0.01, 1 / 12, z)
+    as_array = simulate_vasicek(0.07, 0.15, 0.07, 0.01, np.full(12, 1 / 12), z)
+    assert np.array_equal(even, as_array)
+
+
+def test_simulate_all_with_mpor_keeps_monthly_statistics():
+    sim_u = simulate_all(replace(CFG, n_paths=20_000), mpor=MPOR)
+    assert sim_u["rates"].shape == sim_u["fx"].shape == (20_000, 241)
+    assert np.all(sim_u["rates"][:, 0] == CFG.r0) and np.all(sim_u["fx"][:, 0] == CFG.spot)
+    r10 = sim_u["rates"][:, sim_u["main_idx"][-1]]
+    mean, std = vasicek_mean_std(CFG, 10.0)
+    assert r10.mean() == pytest.approx(mean, abs=4 * std / np.sqrt(20_000))
+    assert r10.std() == pytest.approx(std, rel=0.03)
+    again = simulate_all(replace(CFG, n_paths=20_000), mpor=MPOR)
+    assert np.array_equal(sim_u["rates"], again["rates"])

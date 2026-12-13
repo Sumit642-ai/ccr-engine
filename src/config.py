@@ -57,6 +57,8 @@ CSA: dict[str, Any] = {
     "mta": 1 * CRORE,         # minimum transfer amount
     "mpor_days": 10,          # margin period of risk, business days
 }
+BUSINESS_DAYS_PER_YEAR: int = 252
+MPOR_YEARS: float = CSA["mpor_days"] / BUSINESS_DAYS_PER_YEAR   # 10 / 252 = 0.0397 years
 
 
 # ----------------------------------------------------------------- simulation
