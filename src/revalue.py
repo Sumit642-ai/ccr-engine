@@ -52,10 +52,10 @@ def swap_values_on_grid(trade: dict[str, Any], times: np.ndarray, rates: np.ndar
     (the second term strips out the notional that would be repaid at maturity).
     Bank paying fixed gains when floating > fixed (sign flips for receive-fixed).
 
-    Conventions: on an interior payment date the value is measured just AFTER that payment. On the
-    final (maturity) date the value is the final net coupon, N*tau*(L - K) for pay-fixed, i.e. just
-    BEFORE it settles. After maturity the value is 0. The grid may be uneven (lookback dates between
-    the monthly dates); the payment dates, being on the monthly grid, are looked up by value.
+    Convention: on EVERY payment date (interior and final) the swap is valued just BEFORE the coupon is
+    paid, so the coupon due that day is still in the value; on the final date that is the final net coupon,
+    N*tau*(L - K) for pay-fixed. After maturity the value is 0. The grid may be uneven (lookback dates
+    between the monthly dates); payment dates, being on the monthly grid, are looked up by value.
     """
     n_paths, n_times = rates.shape
     freq = int(trade.get("freq", 2))
@@ -70,14 +70,14 @@ def swap_values_on_grid(trade: dict[str, Any], times: np.ndarray, rates: np.ndar
     t_live, r_live = times[:n_live], rates[:, :n_live]
     notional, fixed_rate = trade["notional"], trade["fixed_rate"]
 
-    # Fixed leg: coupon j is still to come on every date strictly before it (and on the final date itself)
+    # Fixed leg: coupon j is still to come on every date up to and including its own payment date
     fixed_pv = np.zeros((n_paths, n_live))
     for j in pay_idx:
-        upto = j + 1 if j == end else j
-        fixed_pv[:, :upto] += notional * fixed_rate * tau * vasicek_zcb(rates[:, :upto], times[:upto], times[j], a, b, sigma)
+        fixed_pv[:, :j + 1] += notional * fixed_rate * tau * vasicek_zcb(rates[:, :j + 1], times[:j + 1], times[j], a, b, sigma)
 
-    # Floating leg: L was fixed at the last reset date = latest payment date <= t (T - tau on the final date)
-    n_reset = np.minimum(np.floor(t_live / tau + 1e-9).astype(int), n_pay - 1)
+    # Floating leg: L was fixed at the reset date that starts the period containing t; on a payment date that
+    # period is the one ending today, so its coupon is still unpaid (reset = t - tau, next payment = t)
+    n_reset = np.clip(np.ceil(t_live / tau - 1e-9).astype(int) - 1, 0, n_pay - 1)
     reset_t = n_reset * tau
     next_t = reset_t + tau
     p_reset = vasicek_zcb(rates[:, _index_of(times, reset_t)], reset_t, next_t, a, b, sigma)
@@ -155,3 +155,37 @@ def price_portfolio_vasicek(cfg: SimulationConfig) -> pd.DataFrame:
 
 if __name__ == "__main__":
     print(price_portfolio_vasicek(SimulationConfig()).to_string(index=False, float_format=lambda x: f"{x:,.4f}"))
+
+
+def par_rate_vasicek(maturity: float, cfg: SimulationConfig, freq: int = 2) -> float:
+    """Today's Vasicek par swap rate for the given maturity: the fixed rate that makes a new swap worth zero.
+
+    Par = (1 - P(0, T_n)) / (tau * sum of P(0, t_i) over coupon dates); P(0, t) uses the Vasicek bond price
+    at r0. Flat-curve 7% gives about 7.12%, because continuous 7% is 7.1239% in semi-annual terms; Vasicek
+    adds a small convexity adjustment, so today's calibrated numbers come out a few basis points apart.
+    """
+    tau = 1.0 / freq
+    n = int(round(maturity * freq))
+    times = tau * np.arange(1, n + 1)
+    dfs = vasicek_zcb(cfg.r0, 0.0, times, cfg.a, cfg.b, cfg.sigma)
+    return float((1.0 - dfs[-1]) / (tau * dfs.sum()))
+
+
+def build_trades(scenario: str, cfg: SimulationConfig) -> dict[str, dict[str, Any]]:
+    """Return the trade dict for a named book scenario.
+
+    "at_market":        each swap's fixed rate = today's Vasicek par rate + its SPREAD_OVER_PAR; FX strikes
+                        = fair forward at today's spot. This is what a desk would write TODAY.
+    "legacy_7pct_book": the original 7.0% / 7.2% / 7.3% fixed rates in config.TRADES; FX strikes still
+                        reset to fair forward at today's spot (FX forwards are short-dated and roll).
+    Raises ValueError on any other scenario name.
+    """
+    if scenario not in ("at_market", "legacy_7pct_book"):
+        raise ValueError(f"Unknown book scenario {scenario!r}: pick 'at_market' or 'legacy_7pct_book'")
+    trades = {k: dict(v) for k, v in config.TRADES.items()}
+    if scenario == "at_market":
+        for tid, spread in config.SPREAD_OVER_PAR.items():
+            trades[tid]["fixed_rate"] = round(par_rate_vasicek(trades[tid]["maturity"], cfg) + spread, 6)
+    trades["T4"]["strike"] = round(config.fair_forward(cfg.spot, 1.0, cfg.r0, cfg.r_usd), 2)
+    trades["T5"]["strike"] = round(config.fair_forward(cfg.spot, 2.0, cfg.r0, cfg.r_usd), 2)
+    return trades

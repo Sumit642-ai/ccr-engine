@@ -37,11 +37,12 @@ def value_today(trade: dict) -> float:
 def expected_discounted_value(trade: dict, t: float) -> float:
     """What E[D(0,t) * V(t)] must equal, in closed form, from today's Vasicek curve.
 
-    Value plus cash already paid is a martingale, so E[D(0,t)V(t)] = PV today of the cash flows
-    that come AFTER t (on interior payment dates the coupon due that day has just been paid; on the
-    maturity date the final coupon is still in the value). Fixed coupons: N*K*tau*P(0,t_i). Floating
-    coupons: by replication their PV telescopes to N*(P(0, t_reset) - P(0, T_n)). An FX forward has no
-    cash flow before maturity, so this is just V(0). Everything is 0 once the trade has matured.
+    Value plus cash already paid is a martingale, so E[D(0,t)V(t)] = PV today of the cash flows due
+    at or after t (a swap is valued just BEFORE the coupon due on a payment date, so that coupon is
+    still in the value). Fixed coupons: N*K*tau*P(0,t_i). Floating coupons: by replication their PV
+    telescopes to N*(P(0, t_reset) - P(0, T_n)), where t_reset starts the period of the first coupon
+    still due. An FX forward has no cash flow before maturity, so this is just V(0). Everything is 0
+    once the trade has matured.
     """
     if t > trade["maturity"] + 1e-9:
         return 0.0
@@ -49,11 +50,9 @@ def expected_discounted_value(trade: dict, t: float) -> float:
         return value_today(trade)
     tau = 1 / trade["freq"]
     n = int(round(trade["maturity"] * trade["freq"]))
-    final = t >= trade["maturity"] - 1e-9
-    t_reset = trade["maturity"] - tau if final else np.floor(t / tau + 1e-9) * tau
-    fixed = trade["notional"] * trade["fixed_rate"] * tau * sum(
-        p0(i * tau) for i in range(1, n + 1) if (i * tau >= t - 1e-9 if final else i * tau > t + 1e-9))
-    floating = trade["notional"] * (p0(t_reset) - p0(trade["maturity"]))
+    first_due = max(int(np.ceil(t / tau - 1e-9)), 1)             # index of the first coupon due on or after t
+    fixed = trade["notional"] * trade["fixed_rate"] * tau * sum(p0(i * tau) for i in range(first_due, n + 1))
+    floating = trade["notional"] * (p0((first_due - 1) * tau) - p0(trade["maturity"]))
     return floating - fixed if trade["pay_fixed"] else fixed - floating
 
 
@@ -113,15 +112,32 @@ def test_fx_forward_on_maturity_is_final_payoff(sim):
         np.testing.assert_allclose(v[:, k], expected, rtol=0, atol=0.01)
 
 
-def test_swap_just_after_a_payment_equals_par_floater_less_fixed(sim):
-    """At a payment date the floating leg is N*(1 - P(t,T_n)); check the grid code against that."""
+def test_swap_on_a_payment_date_still_includes_the_coupon_due_that_day(sim):
+    """T1 at t = 1y (a payment date), valued just BEFORE the 1y coupon: fixed leg includes the 1y coupon, and the
+    floating leg is the coupon fixed at 0.5y (paid today) plus a par floater from 1y to 5y."""
     trade = config.TRADES["T1"]
     v = swap_values_on_grid(trade, sim["time"], sim["rates"], *PARAMS)
-    k = 12                                                           # t = 1y, a payment date
+    k = 12
     r, t = sim["rates"][:, k], sim["time"][k]
-    float_leg = trade["notional"] * (1 - vasicek_zcb(r, t, 5.0, *PARAMS))
-    fixed_leg = sum(trade["notional"] * 0.07 * 0.5 * vasicek_zcb(r, t, 0.5 * i, *PARAMS) for i in range(3, 11))
-    np.testing.assert_allclose(v[:, k], float_leg - fixed_leg, rtol=0, atol=0.01)  # 1 paisa
+    r_half = sim["rates"][:, 6]
+    libor = (1 / vasicek_zcb(r_half, 0.5, 1.0, *PARAMS) - 1) / 0.5
+    float_leg = trade["notional"] * ((1 + libor * 0.5) - vasicek_zcb(r, t, 5.0, *PARAMS))
+    fixed_leg = sum(trade["notional"] * 0.07 * 0.5 * vasicek_zcb(r, t, 0.5 * i, *PARAMS) for i in range(2, 11))
+    np.testing.assert_allclose(v[:, k], float_leg - fixed_leg, rtol=0, atol=0.01)       # 1 paisa
+
+
+def test_value_before_coupon_minus_coupon_equals_value_after_it(sim):
+    """Exact identity on a payment date: value just before the coupon minus the net coupon due that day equals
+    the value of what is left (par floater from t to T_n minus the remaining fixed coupons)."""
+    trade = config.TRADES["T3"]
+    v = swap_values_on_grid(trade, sim["time"], sim["rates"], *PARAMS)
+    k, t = 24, 2.0                                               # 2y payment date; previous reset at 1.5y (index 18)
+    libor = (1 / vasicek_zcb(sim["rates"][:, 18], 1.5, 2.0, *PARAMS) - 1) / 0.5
+    net_coupon = trade["notional"] * 0.5 * (libor - trade["fixed_rate"])               # float coupon less fixed coupon
+    r = sim["rates"][:, k]
+    after = trade["notional"] * (1 - vasicek_zcb(r, t, 10.0, *PARAMS)) - sum(
+        trade["notional"] * trade["fixed_rate"] * 0.5 * vasicek_zcb(r, t, 0.5 * i, *PARAMS) for i in range(5, 21))
+    np.testing.assert_allclose(v[:, k] - net_coupon, after, rtol=0, atol=0.01)
 
 
 def test_pay_and_receive_fixed_are_opposites(sim):

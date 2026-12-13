@@ -108,7 +108,7 @@ def test_same_seed_gives_identical_paths():
 
 
 # ------------------------------------------------------------- lookback / union grid
-MPOR = 10 / 252
+from src.config import MPOR_YEARS as MPOR   # 10 / 250 years
 
 
 def test_build_time_grid_without_mpor_is_monthly():

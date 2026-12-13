@@ -26,8 +26,15 @@ def flipped(trades: dict) -> dict:
 def test_supervisory_duration_positive_and_grows_with_maturity():
     sd = supervisory_duration(0.0, np.array([0.5, 1, 3, 5, 10]))
     assert np.all(sd > 0) and np.all(np.diff(sd) > 0)
-    assert supervisory_duration(0, 5) == pytest.approx((1 - math.exp(-0.25)) / 0.05)
+    assert supervisory_duration(0, 5) == pytest.approx((math.exp(-0.05 * 0.04) - math.exp(-0.25)) / 0.05)   # S floored at 10/250
     assert supervisory_duration(0, 5) < 5                       # discounting makes it shorter than the maturity
+
+
+def test_supervisory_duration_floors_start_and_end_at_10_business_days():
+    assert supervisory_duration(0.0, 5.0) == pytest.approx(supervisory_duration(0.04, 5.0))   # S = 0 -> 0.04
+    assert supervisory_duration(0.01, 5.0) == pytest.approx(supervisory_duration(0.04, 5.0))
+    assert supervisory_duration(0.0, 0.01) == pytest.approx(0.0)                               # E floored: S = E
+    assert supervisory_duration(0.0, 0.5) > supervisory_duration(0.0, 0.1) > 0
 
 
 def test_supervisory_delta_signs():
@@ -104,25 +111,25 @@ def test_hand_calculated_t1_alone():
     """T1: pay-fixed 100 cr, 5y. V = +0.5 cr (in the money), C = 0, NICA = 0."""
     t1 = {"T1": TRADES["T1"]}
     V = 0.5 * CRORE
-    sd = (1 - math.exp(-0.25)) / 0.05                           # 4.42398
+    sd = (math.exp(-0.002) - math.exp(-0.25)) / 0.05            # 4.38402 (start floored at 10 days = 0.04y)
     notional = 100 * CRORE
     # --- unmargined: MF = sqrt(min(5, 1)) = 1; D = +1 x 100 cr x 4.42398 x 1, all in bucket 2 (1-5y)
     d_unm = notional * sd
     addon_unm = 0.005 * d_unm                                    # EN = |D2| -> 2.21199 cr
     ead_unm = 1.4 * (V + 1.0 * addon_unm)                        # RC = V = 0.5; V - C > 0 -> multiplier 1
-    assert addon_unm / CRORE == pytest.approx(2.21199, abs=1e-5)
-    assert ead_unm / CRORE == pytest.approx(3.79679, abs=1e-5)
+    assert addon_unm / CRORE == pytest.approx(2.19201, abs=1e-5)
+    assert ead_unm / CRORE == pytest.approx(3.76881, abs=1e-5)
     res = saccr_netting_set(t1, V, margined=False, **KW)
     assert res["D2"] == pytest.approx(d_unm) and res["D1"] == res["D3"] == 0 and res["multiplier"] == 1.0
     assert res["rc"] == pytest.approx(V) and res["ead"] == pytest.approx(ead_unm)
     assert saccr_ead(t1, V, False, **KW) == pytest.approx(ead_unm)
-    # --- margined: MF = 1.5 x sqrt(10/250) = 0.3; add-on = 0.3 x 2.21199 = 0.66360 cr; RC = max(0.5, 5 + 1, 0) = 6
+    # --- margined: MF = 1.5 x sqrt(10/250) = 0.3; add-on = 0.3 x 2.19201 = 0.65760 cr; RC = max(0.5, 5 + 1, 0) = 6
     addon_m = 0.3 * addon_unm
-    ead_m_raw = 1.4 * (6 * CRORE + addon_m)                      # 9.3290 cr ...
+    ead_m_raw = 1.4 * (6 * CRORE + addon_m)                      # 9.3206 cr ...
     res_m = saccr_netting_set(t1, V, margined=True, **KW)
     assert res_m["addon"] == pytest.approx(addon_m) and res_m["rc"] == pytest.approx(6 * CRORE)
-    assert res_m["ead"] / CRORE == pytest.approx(9.32904, abs=1e-5) and res_m["ead"] == pytest.approx(ead_m_raw)
-    assert saccr_ead(t1, V, True, **KW) == pytest.approx(ead_unm)   # ... capped at the unmargined 3.797 cr
+    assert res_m["ead"] / CRORE == pytest.approx(9.32064, abs=1e-5) and res_m["ead"] == pytest.approx(ead_m_raw)
+    assert saccr_ead(t1, V, True, **KW) == pytest.approx(ead_unm)   # ... capped at the unmargined 3.769 cr
 
 
 def test_fx_hedging_set_offsets_fully():

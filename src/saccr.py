@@ -22,7 +22,7 @@ ALPHA = 1.4              # EAD multiplier on (RC + PFE)
 FLOOR = 0.05             # floor of the multiplier
 SF_IR = 0.005            # supervisory factor, interest rates (0.5%)
 SF_FX = 0.04             # supervisory factor, FX (4%)
-BD_PER_YEAR = 250        # SA-CCR counts 250 business days a year (Week 4's MPOR used 252)
+BD_PER_YEAR = config.BUSINESS_DAYS_PER_YEAR   # 250 business days a year, same as the MPOR in the simulation
 MIN_BD = 10              # floor of 10 business days on maturities and the MPOR
 TRADE_COLUMNS = ["trade_id", "asset_class", "bucket", "delta", "notional", "maturity", "sd", "adj_notional",
                  "mf_unmargined", "mf_margined", "d_unmargined", "d_margined"]
@@ -33,9 +33,12 @@ def supervisory_duration(S: float | np.ndarray, E: float | np.ndarray) -> float 
 
     A swap's sensitivity to rates grows with its life, so a 10-year swap counts for more than a
     1-year swap of the same notional. S is when the rate period starts (0 for a swap already
-    running) and E when it ends. The 5% is a supervisory discount rate. Always positive for E > S.
+    running) and E when it ends. The 5% is a supervisory discount rate. S and E are floored at
+    10 business days (10/250 years), so even a swap about to expire has a small positive duration.
     """
-    return (np.exp(-0.05 * np.asarray(S, dtype=float)) - np.exp(-0.05 * np.asarray(E, dtype=float))) / 0.05
+    floor = MIN_BD / BD_PER_YEAR
+    s_floored, e_floored = np.maximum(np.asarray(S, dtype=float), floor), np.maximum(np.asarray(E, dtype=float), floor)
+    return (np.exp(-0.05 * s_floored) - np.exp(-0.05 * e_floored)) / 0.05
 
 
 def supervisory_delta(trade: dict[str, Any]) -> int:
