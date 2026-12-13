@@ -1,0 +1,273 @@
+"""Streamlit dashboard for the CCR engine.
+
+Run with:  streamlit run app.py   (from the project root, venv active)
+
+The sidebar controls model parameters, the CSA (netting + collateral) and credit inputs. The main page
+shows KPI tiles, four Plotly charts, two tables and a plain-English "How it works" box. Simulation is
+cached: changing only credit inputs re-runs just the exposure/CVA/SA-CCR layer.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+
+from src import config
+from src.config import CRORE, PLACEHOLDER
+from src.engine import WWR_GRID, compute_metrics, run_simulation
+
+# ---------------------------------------------------------------- page config
+st.set_page_config(page_title="CCR Engine - ABC netting set", layout="wide",
+                   initial_sidebar_state="expanded")
+JSON_PATH = Path(__file__).parent / "data" / "calibrated_params.json"
+
+
+# ---------------------------------------------------------------- defaults
+@st.cache_data(show_spinner=False)
+def _default_params() -> dict[str, Any]:
+    """Load calibrated params from data/calibrated_params.json; fall back to placeholders if absent."""
+    if JSON_PATH.exists():
+        payload = json.loads(JSON_PATH.read_text())
+        params = {**payload["params"]}
+        params.update({"se_" + k: v for k, v in (payload.get("standard_errors") or {}).items() if v is not None})
+        params["source"] = "calibrated"
+        for k in ("last_rate_date", "last_fx_date", "calibration_date", "data_sources"):
+            params[k] = payload.get(k)
+        return params
+    return {**PLACEHOLDER, "source": "placeholder"}
+
+
+DEFAULTS = _default_params()
+R_USD_DEFAULT = PLACEHOLDER["r_usd"]
+
+
+# ---------------------------------------------------------------- cached heavy path
+@st.cache_data(show_spinner="Simulating paths ...")
+def cached_simulation(scenario: str, r0: float, a: float, b: float, sigma: float, spot: float,
+                      sigma_fx: float, r_usd: float, rho: float, n_paths: int, seed: int) -> dict:
+    """Thin wrapper over src.engine.run_simulation for Streamlit's cache."""
+    return run_simulation(scenario, r0, a, b, sigma, spot, sigma_fx, r_usd, rho, n_paths, seed)
+
+
+@st.cache_data(show_spinner="Computing exposure, CVA and SA-CCR ...")
+def cached_metrics(scenario: str, r0: float, a: float, b: float, sigma: float, spot: float,
+                   sigma_fx: float, r_usd: float, rho: float, n_paths: int, seed: int,
+                   use_collateral: bool, threshold_cr: float, mta_cr: float, mpor_bd: int,
+                   credit_bp: float, lgd: float, beta: float) -> dict:
+    """Simulation (cached) + metrics (cheap). The sim is reused across credit-only changes.
+
+    Sidebar defaults match this function's defaults so the FIRST landing page call hits the same cache
+    key: the cold-start computation then stays warm for every subsequent visitor to this deploy
+    (Streamlit Cloud shares the cache across sessions within one process).
+    """
+    sim = cached_simulation(scenario, r0, a, b, sigma, spot, sigma_fx, r_usd, rho, n_paths, seed)
+    return compute_metrics(sim, use_collateral=use_collateral, threshold=threshold_cr * CRORE, mta=mta_cr * CRORE,
+                           mpor_bd=mpor_bd, credit_spread=credit_bp / 1e4, lgd=lgd, beta=beta)
+
+
+# ---------------------------------------------------------------- sidebar
+def _reset_to_calibrated() -> None:
+    """Reset every widget to its calibrated default by clearing its session_state key, then rerun."""
+    for k in ("scenario", "use_collateral", "threshold_cr", "mta_cr", "mpor_bd", "credit_bp", "lgd",
+              "beta", "sigma_mult", "sigma_fx_mult", "n_paths", "seed"):
+        st.session_state.pop(k, None)
+    st.rerun()
+
+
+with st.sidebar:
+    st.title("Inputs")
+    st.caption(f"Defaults: **{DEFAULTS['source']}**"
+               + (f" ({DEFAULTS.get('calibration_date', '?')})" if DEFAULTS["source"] == "calibrated" else ""))
+
+    st.subheader("Book")
+    scenario = st.radio("Scenario", ["at_market", "legacy_7pct_book"], key="scenario",
+                        help="at_market: fixed rates = today's Vasicek par rate + spread. legacy: original 7-7.3%.")
+
+    st.subheader("CSA")
+    use_collateral = st.checkbox("Collateral on", value=True, key="use_collateral")
+    threshold_cr = st.number_input("Threshold (cr)", 0.0, 100.0, 5.0, 0.5, key="threshold_cr")
+    mta_cr = st.number_input("MTA (cr)", 0.0, 20.0, 1.0, 0.25, key="mta_cr")
+    mpor_bd = st.number_input("MPOR (business days)", 1, 60, 10, 1, key="mpor_bd")
+
+    st.subheader("Credit")
+    credit_bp = st.slider("Credit spread (bp)", 50, 1000, 250, 10, key="credit_bp")
+    lgd = st.slider("LGD", 0.1, 0.9, 0.60, 0.05, key="lgd")
+    beta = st.slider("Wrong-way beta", -1.0, 1.0, 0.0, 0.1, key="beta",
+                     help="0 = independent. Positive = default likelier when rates are high.")
+
+    st.subheader("Model volatility (x calibrated)")
+    sigma_mult = st.slider("Rate vol multiplier", 0.5, 1.5, 1.0, 0.05, key="sigma_mult")
+    sigma_fx_mult = st.slider("FX vol multiplier", 0.5, 1.5, 1.0, 0.05, key="sigma_fx_mult")
+
+    st.subheader("Simulation")
+    n_paths = st.select_slider("Number of paths", options=[1000, 2000, 5000, 10000], value=2000, key="n_paths",
+                               help="Default 2,000 keeps each refresh ~1 s on Streamlit Cloud. 10,000 matches the headline.")
+    seed = st.number_input("Seed", 0, 9999, 42, 1, key="seed")
+
+    st.button("Reset to calibrated", on_click=_reset_to_calibrated)
+
+
+# ---------------------------------------------------------------- compute
+params = {k: DEFAULTS.get(k, PLACEHOLDER[k]) for k in ("r0", "a", "b", "sigma", "spot", "sigma_fx", "rho")}
+metrics = cached_metrics(scenario=scenario, r0=params["r0"], a=params["a"], b=params["b"],
+                         sigma=params["sigma"] * sigma_mult, spot=params["spot"],
+                         sigma_fx=params["sigma_fx"] * sigma_fx_mult, r_usd=R_USD_DEFAULT, rho=params["rho"],
+                         n_paths=int(n_paths), seed=int(seed), use_collateral=use_collateral,
+                         threshold_cr=float(threshold_cr), mta_cr=float(mta_cr), mpor_bd=int(mpor_bd),
+                         credit_bp=float(credit_bp), lgd=float(lgd), beta=float(beta))
+
+
+# ---------------------------------------------------------------- header + KPI tiles
+st.title("CCR engine - ABC netting set")
+st.caption(f"Scenario: **{scenario}** | main case: **{metrics['main_case']}** | "
+           f"paths: {n_paths:,} | seed: {int(seed)}")
+
+cva_main = metrics["cva"][metrics["main_case"]]
+k1, k2, k3, k4 = st.columns(4)
+k1.metric("V today", f"{metrics['v_today'] / CRORE:.2f} cr")
+k2.metric("Peak EE", f"{metrics['peak_ee'][metrics['main_case']] / CRORE:.2f} cr")
+k3.metric("Peak PFE 95%", f"{metrics['peak_pfe95'][metrics['main_case']] / CRORE:.2f} cr")
+k4.metric("EPE", f"{metrics['epe'][metrics['main_case']] / CRORE:.2f} cr")
+
+k5, k6, k7, k8 = st.columns(4)
+k5.metric("CVA", f"{cva_main / CRORE:.3f} cr", help=f"= {cva_main / 1e5:.2f} lakh")
+k6.metric("CS01", f"{metrics['cs01'] / CRORE:.5f} cr/bp",
+          help=f"CVA change for +1 bp credit spread (= Rs {metrics['cs01']:,.0f})")
+k7.metric("SA-CCR EAD",
+          f"{(metrics['saccr_ead_margined'] if use_collateral else metrics['saccr_ead_unmargined']) / CRORE:.2f} cr")
+k8.metric("1.4 x Eff EPE", f"{metrics['imm_eepe'] / CRORE:.2f} cr")
+
+st.caption(f"Monte Carlo with {int(n_paths):,} paths; figures move slightly with path count. "
+           f"Headline results use 10,000 paths.")
+
+
+# ---------------------------------------------------------------- charts
+def _plot_ee_pfe(profile_df: pd.DataFrame, title: str) -> go.Figure:
+    """Chart 1: EE and 5/95% PFE band over time for the main case."""
+    t = profile_df["time"]
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=t, y=profile_df["PFE95"] / CRORE, name="PFE 95%",
+                             line=dict(color="#2E86DE", width=2.4)))
+    fig.add_trace(go.Scatter(x=t, y=profile_df["EE"] / CRORE, name="EE",
+                             line=dict(color="#E74C3C", width=2.4)))
+    fig.update_layout(title=title, xaxis_title="years", yaxis_title="crore", height=350,
+                      margin=dict(l=40, r=20, t=50, b=40), legend=dict(orientation="h", y=1.1))
+    return fig
+
+
+def _plot_ee_three_cases(profiles: dict, main: str) -> go.Figure:
+    """Chart 2: EE for no netting, netted, netted+collateral; the sidebar's selected main case is thicker."""
+    colours = {"No netting": "#95A5A6", "Netted": "#F39C12", "Netted + collateral": "#E74C3C"}
+    fig = go.Figure()
+    for name, p in profiles.items():
+        fig.add_trace(go.Scatter(x=p["time"], y=p["EE"] / CRORE, name=name,
+                                 line=dict(color=colours[name], width=3.0 if name == main else 1.8)))
+    fig.update_layout(title="Expected exposure (EE) by case", xaxis_title="years", yaxis_title="crore",
+                      height=350, margin=dict(l=40, r=20, t=50, b=40), legend=dict(orientation="h", y=1.1))
+    return fig
+
+
+def _plot_cva_by_year(by_year: pd.DataFrame) -> go.Figure:
+    """Chart 3: CVA contribution per year for the main case."""
+    fig = go.Figure(go.Bar(x=by_year["year"], y=by_year["cva"] / CRORE,
+                           text=[f"{s:.0%}" for s in by_year["share"]], textposition="outside",
+                           marker_color="#2E86DE"))
+    fig.update_layout(title="CVA by year, main case", xaxis_title="year", yaxis_title="crore",
+                      height=350, margin=dict(l=40, r=20, t=50, b=40))
+    return fig
+
+
+def _plot_wwr_curve(wwr_curve: dict, selected_beta: float, selected_cva: float) -> go.Figure:
+    """Chart 4: CVA as a function of the wrong-way-risk beta, with the selected beta marked."""
+    betas = list(wwr_curve)
+    fig = go.Figure(go.Scatter(x=betas, y=[v / CRORE for v in wwr_curve.values()], mode="lines+markers",
+                               name="CVA", line=dict(color="#8E44AD", width=2.4),
+                               marker=dict(size=9)))
+    fig.add_trace(go.Scatter(x=[selected_beta], y=[selected_cva / CRORE], mode="markers",
+                             name=f"selected beta = {selected_beta:+.1f}",
+                             marker=dict(size=14, color="#E74C3C", symbol="x", line=dict(width=2))))
+    fig.update_layout(title="CVA vs wrong-way-risk beta, main case", xaxis_title="beta",
+                      yaxis_title="crore", height=350, margin=dict(l=40, r=20, t=50, b=40),
+                      legend=dict(orientation="h", y=1.1))
+    return fig
+
+
+col_a, col_b = st.columns(2)
+col_a.plotly_chart(_plot_ee_pfe(metrics["profiles"][metrics["main_case"]],
+                                f"Exposure over time - {metrics['main_case']}"), use_container_width=True)
+col_b.plotly_chart(_plot_ee_three_cases(metrics["profiles"], metrics["main_case"]),
+                   use_container_width=True)
+
+col_c, col_d = st.columns(2)
+col_c.plotly_chart(_plot_cva_by_year(metrics["by_year"]), use_container_width=True)
+col_d.plotly_chart(_plot_wwr_curve(metrics["wwr_curve"], float(beta), metrics["wwr_selected"]),
+                   use_container_width=True)
+
+
+# ---------------------------------------------------------------- tables
+st.subheader("SA-CCR breakdown")
+st.caption("All amounts in crore, except the multiplier.")
+st.dataframe(metrics["saccr_breakdown"].round(4), use_container_width=True)
+
+st.subheader("Trades (today)")
+# Em-dash in the TOTAL row for the columns that do not apply to a portfolio-level entry.
+_trades_fmt = {"Notional (cr)": "{:.4f}", "Key rate (%)": "{:.4f}", "Maturity (y)": "{:.1f}",
+               "V today (cr)": "{:.4f}"}
+st.dataframe(metrics["trades_table"].style.format(_trades_fmt, na_rep="—"), use_container_width=True)
+
+
+# ---------------------------------------------------------------- expanders
+with st.expander("How it works"):
+    st.markdown("""
+- **Simulation.** INR short rate follows the Vasicek model (`dr = a (b - r) dt + sigma dW`); USD/INR
+  follows GBM with drift equal to `r_INR - r_USD` and FX vol `sigma_fx`. The two shocks are correlated
+  by `rho`. The grid is monthly with a lookback date added `MPOR` business days before each monthly
+  date, so collateral based on `V(t - MPOR)` is simulated, not interpolated.
+- **Revaluation.** Every trade is priced on every path and date using the Vasicek closed-form bond
+  price. Swaps are valued just before each coupon so the coupon due that day is still in the value.
+  FX forwards use their standard formula.
+- **Exposure.** `EE(t) = mean over paths of max(V, 0)`; `PFE95(t)` = 95th percentile of the same. Three
+  cases: no netting (sum of positives per trade), netted (positive part of the net value), netted +
+  collateral (positive part of net minus collateral held, using the lookback value).
+- **CVA.** `CVA = LGD * sum of EE_disc(t_i) * PD(t_{i-1}, t_i)`, with `PD = S(t_{i-1}) - S(t_i)` from
+  the flat hazard `lambda = spread / LGD`. Wrong-way risk ties the path-wise hazard to the rate on
+  that path, and `c(t)` is solved date by date so the AVERAGE survival still matches `exp(-lambda t)`.
+- **SA-CCR.** Basel CRE52: `EAD = 1.4 (RC + multiplier x AddOn)`. IR add-on uses supervisory duration
+  per bucket and the 1.4/0.6 correlations; FX add-on is 4% of the sum of adjusted notionals (one
+  USD/INR hedging set). Margined RC has a floor of `TH + MTA - NICA`; margined EAD is capped at the
+  unmargined EAD.
+    """.strip())
+
+with st.expander("Assumptions & limitations"):
+    st.markdown("""
+- **Vasicek fitted to one series, not the whole curve.** `a`, `b`, `sigma` come from the OECD India
+  3-month interbank rate (FRED series INDIR3TIB01STM) as a short-rate proxy. We discount every trade
+  with the Vasicek bond price at `r0`; a multi-factor or SABR fit would price the curve better.
+- **Historical calibration.** Standard errors are large on 15 years of monthly data, especially for
+  `a` (plus/minus ~0.2). The real `a` is likely lower; results do not change direction.
+- **Flat credit curve.** A single spread, flat in time, with 60% LGD. No ratings migration.
+- **`beta` is a stress dial, not a calibrated correlation.** Raising `beta` shows the sensitivity of
+  CVA to wrong-way risk; a positive `beta` would need a credit-rate joint model to calibrate.
+- **Monthly margining.** The CSA is applied on the monthly grid with a `MPOR`-shifted value. Real
+  daily margining would reduce exposure further.
+- **One counterparty, one netting set.** No CCP, no multi-counterparty aggregation.
+- **R_USD is a flat input** (0.045 by default); not calibrated here.
+    """.strip())
+
+
+# ---------------------------------------------------------------- footer
+st.divider()
+sources = DEFAULTS.get("data_sources", {})
+footer = [f"Params source: **{DEFAULTS['source']}**"]
+if DEFAULTS["source"] == "calibrated":
+    footer.append(f"last rate: {DEFAULTS.get('last_rate_date', '?')}")
+    footer.append(f"last FX: {DEFAULTS.get('last_fx_date', '?')}")
+    footer.append(f"calibrated on: {DEFAULTS.get('calibration_date', '?')}")
+for kind, s in sources.items():
+    footer.append(f"[{kind}]({s['url']}) - {s['source']}")
+st.caption(" | ".join(footer))

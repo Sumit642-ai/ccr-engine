@@ -1,0 +1,11 @@
+# Developer-only dependencies: tests, notebooks, and one-time data downloads.
+# The deployed app does NOT need these — they stay out of requirements.txt.
+-r requirements.txt
+
+pytest==8.3.4
+yfinance==0.2.51       # scripts/download_data.py
+jupyter==1.1.1         # notebooks/
+ipykernel==6.29.5
+matplotlib==3.9.2      # notebooks/
+nbconvert==7.16.4      # headless notebook execution
+nbformat==5.10.4

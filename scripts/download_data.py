@@ -16,6 +16,9 @@ from pathlib import Path
 import pandas as pd
 import yfinance as yf
 
+from src import config
+from src.calibrate import calibrate_all, save_calibration_to_json
+
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 
 
@@ -40,7 +43,19 @@ def main() -> None:
     fx.to_csv(fx_path, index=False)
     print(f"FX    ({fx_path.name}): {fx['date'].iloc[0].date()} to {fx['date'].iloc[-1].date()} "
           f"| rows: {len(fx):,} | last spot: {float(fx['usdinr'].iloc[-1]):.2f}")
+    _refresh_calibration_json()
 
 
 if __name__ == "__main__":
     main()
+
+
+def _refresh_calibration_json() -> None:
+    """After a successful download, re-calibrate and overwrite data/calibrated_params.json.
+
+    The JSON is what the Streamlit app reads when a clone has no raw CSVs (they are git-ignored).
+    """
+    params = calibrate_all(r0_override=config.R0_OVERRIDE)
+    json_path = save_calibration_to_json(DATA_DIR / "calibrated_params.json", params)
+    print(f"Calibrated params saved: {json_path.name} | r0 = {params['r0'] * 100:.2f}%, "
+          f"b = {params['b'] * 100:.2f}%, sigma_fx = {params['sigma_fx'] * 100:.2f}%")

@@ -1,8 +1,7 @@
-numpy
-pandas
-scipy
-matplotlib
-plotly
-jupyter
-ipykernel
-streamlit
+# Runtime dependencies. Pinned to versions that install cleanly on Python 3.12.
+# Streamlit Community Cloud reads this file at deploy time.
+numpy==2.1.3
+pandas==2.2.3
+scipy==1.14.1
+streamlit==1.40.2
+plotly==5.24.1

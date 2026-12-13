@@ -1,5 +1,28 @@
-venv/
+# Python
 __pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
 .ipynb_checkpoints/
-*.pyc
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Local IDE / editor
+.vscode/
+.idea/
+*.swp
+
+# Scratch
+scratch/
+scratchpad/
+
+# Raw market-data CSVs stay local; the committed JSON lets the app run from a clone.
 data/*.csv
+data/demo/
+!data/calibrated_params.json
+
+# Legacy scratch at project root
+test.py

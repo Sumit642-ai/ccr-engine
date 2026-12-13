@@ -8,9 +8,11 @@ which argument to pass. This module does not import src.config at import time (c
 """
 from __future__ import annotations
 
+import json
 import re
 import warnings
 from dataclasses import asdict, dataclass
+from datetime import date
 from pathlib import Path
 
 import numpy as np
@@ -322,9 +324,72 @@ def calibrate_all(tbill_path: str | Path | None = None, usdinr_path: str | Path 
             "last_fx_date": str(daily_fx.index[-1].date())}
 
 
+DATA_SOURCES = {
+    "rates": {"name": "India 3-month interbank rate (OECD, monthly)",
+              "source": "FRED (series INDIR3TIB01STM)",
+              "url": "https://fred.stlouisfed.org/series/INDIR3TIB01STM"},
+    "fx":    {"name": "USD/INR daily close",
+              "source": "Yahoo Finance via yfinance (ticker USDINR=X)",
+              "url": "https://finance.yahoo.com/quote/USDINR%3DX/"},
+}
+
+
+def save_calibration_to_json(path: str | Path, params: dict[str, float] | None = None) -> Path:
+    """Dump the calibrated parameters, their standard errors and provenance to a JSON file.
+
+    Commit this file so the app and tests run even without the raw CSVs (which may be large or have
+    redistribution limits). Call site: scripts/download_data.py after a successful download.
+    """
+    if params is None:
+        params = calibrate_all()
+    payload = {
+        "params": {k: params[k] for k in ("r0", "a", "b", "sigma", "sigma_fx", "rho", "spot")},
+        "standard_errors": {k: params.get(f"se_{k}") for k in ("a", "b", "sigma", "sigma_fx", "rho")},
+        "sample_sizes": {"n_rate_obs": params.get("n_rate_obs"), "n_fx_obs": params.get("n_fx_obs"),
+                         "n_fx_returns": params.get("n_fx_returns"), "n_corr": params.get("n_corr")},
+        "r0_source": params.get("r0_source"), "r0_from_series": params.get("r0_from_series"),
+        "last_rate_date": params.get("last_rate_date"), "last_fx_date": params.get("last_fx_date"),
+        "data_sources": DATA_SOURCES, "calibration_date": date.today().isoformat(),
+    }
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2))
+    return path
+
+
+def _load_calibration_json(path: Path) -> dict[str, float]:
+    """Read a JSON written by save_calibration_to_json and flatten it into the dict calibrated_params_from_files returns."""
+    payload = json.loads(path.read_text())
+    out = dict(payload["params"])
+    for k, v in (payload.get("standard_errors") or {}).items():
+        if v is not None:
+            out[f"se_{k}"] = v
+    for k, v in (payload.get("sample_sizes") or {}).items():
+        if v is not None:
+            out[k] = v
+    for k in ("r0_source", "r0_from_series", "last_rate_date", "last_fx_date"):
+        if payload.get(k) is not None:
+            out[k] = payload[k]
+    return out
+
+
 def calibrated_params_from_files(r0_override: float | None = None) -> dict[str, float]:
-    """The seven model inputs (r0, a, b, sigma, spot, sigma_fx, rho) calibrated from the CSVs in config.DATA_DIR."""
-    full = calibrate_all(r0_override=r0_override)
+    """The seven model inputs (r0, a, b, sigma, spot, sigma_fx, rho).
+
+    Tries the raw CSVs first (full calibration, with freshly estimated standard errors). Falls back
+    to data/calibrated_params.json so the app runs from a clone that has no CSVs. If r0_override is
+    set, it replaces the r0 that came from either source.
+    """
+    from src import config
+    try:
+        full = calibrate_all(r0_override=r0_override)
+    except FileNotFoundError:
+        json_path = config.DATA_DIR / "calibrated_params.json"
+        if not json_path.exists():
+            raise
+        full = _load_calibration_json(json_path)
+        if r0_override is not None:
+            full["r0"] = float(r0_override)
     return {k: full[k] for k in ("r0", "a", "b", "sigma", "spot", "sigma_fx", "rho")}
 
 

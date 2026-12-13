@@ -1,0 +1,41 @@
+{
+  "params": {
+    "r0": 0.0561,
+    "a": 0.35268293194013467,
+    "b": 0.05763499481210458,
+    "sigma": 0.012504949196980124,
+    "sigma_fx": 0.05946488486604007,
+    "rho": -0.10246986252982491,
+    "spot": 92.41999816894531
+  },
+  "standard_errors": {
+    "a": 0.19856688182567678,
+    "b": 0.009820819550906178,
+    "sigma": 0.000672479959060531,
+    "sigma_fx": 0.0007542322172069267,
+    "rho": 0.0843724155915679
+  },
+  "sample_sizes": {
+    "n_rate_obs": 179,
+    "n_fx_obs": 3110,
+    "n_fx_returns": 3109,
+    "n_corr": 141
+  },
+  "r0_source": "override",
+  "r0_from_series": 0.056100000000000004,
+  "last_rate_date": "2026-10-31",
+  "last_fx_date": "2026-12-13",
+  "data_sources": {
+    "rates": {
+      "name": "India 3-month interbank rate (OECD, monthly)",
+      "source": "FRED (series INDIR3TIB01STM)",
+      "url": "https://fred.stlouisfed.org/series/INDIR3TIB01STM"
+    },
+    "fx": {
+      "name": "USD/INR daily close",
+      "source": "Yahoo Finance via yfinance (ticker USDINR=X)",
+      "url": "https://finance.yahoo.com/quote/USDINR%3DX/"
+    }
+  },
+  "calibration_date": "2026-12-13"
+}

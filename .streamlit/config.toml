@@ -1,0 +1,17 @@
+# Dark theme to match the KPI colours used in the Plotly charts (red for EE, blue for PFE).
+# base = "dark" sets Streamlit's built-in dark palette; the explicit overrides below keep the
+# backgrounds slightly bluer and lift the primary accent so the metric highlights read clearly.
+
+[theme]
+base = "dark"
+primaryColor = "#E74C3C"
+backgroundColor = "#0E1117"
+secondaryBackgroundColor = "#1E1E26"
+textColor = "#FAFAFA"
+font = "sans serif"
+
+[server]
+headless = true
+
+[browser]
+gatherUsageStats = false
