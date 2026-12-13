@@ -22,7 +22,7 @@ from src.config import CRORE, PLACEHOLDER
 from src.engine import WWR_GRID, compute_metrics, run_simulation
 
 # ---------------------------------------------------------------- page config
-st.set_page_config(page_title="CCR Engine - ABC netting set", layout="wide",
+st.set_page_config(page_title="CCR Engine: ABC Steel", layout="wide",
                    initial_sidebar_state="expanded")
 JSON_PATH = Path(__file__).parent / "data" / "calibrated_params.json"
 
@@ -123,11 +123,15 @@ metrics = cached_metrics(scenario=scenario, r0=params["r0"], a=params["a"], b=pa
 
 
 # ---------------------------------------------------------------- header + KPI tiles
-st.title("CCR engine - ABC netting set")
+st.title("CCR Engine: ABC Steel")
+st.markdown("Monte Carlo counterparty credit risk, CVA and Basel SA-CCR for an INR swap + FX book.")
+st.caption("About: source on [github.com/Sumit642-ai/ccr-engine]"
+           "(https://github.com/Sumit642-ai/ccr-engine).")
 st.caption(f"Scenario: **{scenario}** | main case: **{metrics['main_case']}** | "
-           f"paths: {n_paths:,} | seed: {int(seed)}")
+           f"paths: {int(n_paths):,} | seed: {int(seed)}")
 
 cva_main = metrics["cva"][metrics["main_case"]]
+saccr_ead = metrics["saccr_ead_margined"] if use_collateral else metrics["saccr_ead_unmargined"]
 k1, k2, k3, k4 = st.columns(4)
 k1.metric("V today", f"{metrics['v_today'] / CRORE:.2f} cr")
 k2.metric("Peak EE", f"{metrics['peak_ee'][metrics['main_case']] / CRORE:.2f} cr")
@@ -135,12 +139,11 @@ k3.metric("Peak PFE 95%", f"{metrics['peak_pfe95'][metrics['main_case']] / CRORE
 k4.metric("EPE", f"{metrics['epe'][metrics['main_case']] / CRORE:.2f} cr")
 
 k5, k6, k7, k8 = st.columns(4)
-k5.metric("CVA", f"{cva_main / CRORE:.3f} cr", help=f"= {cva_main / 1e5:.2f} lakh")
-k6.metric("CS01", f"{metrics['cs01'] / CRORE:.5f} cr/bp",
-          help=f"CVA change for +1 bp credit spread (= Rs {metrics['cs01']:,.0f})")
-k7.metric("SA-CCR EAD",
-          f"{(metrics['saccr_ead_margined'] if use_collateral else metrics['saccr_ead_unmargined']) / CRORE:.2f} cr")
-k8.metric("1.4 x Eff EPE", f"{metrics['imm_eepe'] / CRORE:.2f} cr")
+k5.metric("CVA", f"{cva_main / CRORE:.2f} cr", help=f"= {cva_main / 1e5:.2f} lakh")
+k6.metric("CS01", f"Rs {metrics['cs01']:,.0f}/bp",
+          help="CVA change for a +1 bp move in the credit spread.")
+k7.metric("SA-CCR EAD", f"{saccr_ead / CRORE:.2f} cr")
+k8.metric("1.4 x Eff. EPE", f"{metrics['imm_eepe'] / CRORE:.2f} cr")
 
 st.caption(f"Monte Carlo with {int(n_paths):,} paths; figures move slightly with path count. "
            f"Headline results use 10,000 paths.")
@@ -167,7 +170,7 @@ def _plot_ee_three_cases(profiles: dict, main: str) -> go.Figure:
     for name, p in profiles.items():
         fig.add_trace(go.Scatter(x=p["time"], y=p["EE"] / CRORE, name=name,
                                  line=dict(color=colours[name], width=3.0 if name == main else 1.8)))
-    fig.update_layout(title="Expected exposure (EE) by case", xaxis_title="years", yaxis_title="crore",
+    fig.update_layout(title="EE by case", xaxis_title="years", yaxis_title="crore",
                       height=350, margin=dict(l=40, r=20, t=50, b=40), legend=dict(orientation="h", y=1.1))
     return fig
 
@@ -177,7 +180,7 @@ def _plot_cva_by_year(by_year: pd.DataFrame) -> go.Figure:
     fig = go.Figure(go.Bar(x=by_year["year"], y=by_year["cva"] / CRORE,
                            text=[f"{s:.0%}" for s in by_year["share"]], textposition="outside",
                            marker_color="#2E86DE"))
-    fig.update_layout(title="CVA by year, main case", xaxis_title="year", yaxis_title="crore",
+    fig.update_layout(title="CVA by year", xaxis_title="year", yaxis_title="crore",
                       height=350, margin=dict(l=40, r=20, t=50, b=40))
     return fig
 
@@ -191,15 +194,15 @@ def _plot_wwr_curve(wwr_curve: dict, selected_beta: float, selected_cva: float) 
     fig.add_trace(go.Scatter(x=[selected_beta], y=[selected_cva / CRORE], mode="markers",
                              name=f"selected beta = {selected_beta:+.1f}",
                              marker=dict(size=14, color="#E74C3C", symbol="x", line=dict(width=2))))
-    fig.update_layout(title="CVA vs wrong-way-risk beta, main case", xaxis_title="beta",
+    fig.update_layout(title="CVA vs wrong-way beta", xaxis_title="beta",
                       yaxis_title="crore", height=350, margin=dict(l=40, r=20, t=50, b=40),
                       legend=dict(orientation="h", y=1.1))
     return fig
 
 
 col_a, col_b = st.columns(2)
-col_a.plotly_chart(_plot_ee_pfe(metrics["profiles"][metrics["main_case"]],
-                                f"Exposure over time - {metrics['main_case']}"), use_container_width=True)
+col_a.plotly_chart(_plot_ee_pfe(metrics["profiles"][metrics["main_case"]], "EE & PFE95 over time"),
+                   use_container_width=True)
 col_b.plotly_chart(_plot_ee_three_cases(metrics["profiles"], metrics["main_case"]),
                    use_container_width=True)
 
