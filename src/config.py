@@ -37,6 +37,12 @@ R0_OVERRIDE: float | None = 0.0561
 # so they don't depend on this default.
 BOOK_SCENARIO: str = "at_market"
 
+# -------------------------------------------------------------------- rate model
+# "hull_white": 1-factor HW fitted exactly to today's INR zero curve (see src/curve.py and src/hull_white.py).
+# "vasicek":    simple 1-factor Vasicek with (a, b, sigma); keeps the Week 1-9 behaviour for comparison.
+# RATE_MODEL is the DEFAULT the engine / app use; SimulationConfig.rate_model can override per-call.
+RATE_MODEL: str = "hull_white"
+
 # Spreads (decimal) of each swap's fixed rate over today's Vasicek par rate, from the bank's side:
 # a negative spread means the bank pays BELOW par (good for a pay-fixed swap).
 SPREAD_OVER_PAR: dict[str, float] = {
@@ -132,6 +138,10 @@ class SimulationConfig:
     sigma_fx: float = _calibrated.get("sigma_fx", PLACEHOLDER["sigma_fx"])
     r_usd: float = _calibrated.get("r_usd", PLACEHOLDER["r_usd"])
     rho: float = _calibrated.get("rho", PLACEHOLDER["rho"])
+    # Which short-rate model drives simulate_all / revalue. Kept as "vasicek" on the config class
+    # so existing tests that build SimulationConfig() directly keep their Vasicek behaviour; the
+    # engine and app default to the module-level RATE_MODEL ("hull_white") by passing it explicitly.
+    rate_model: str = "vasicek"
 
     @property
     def n_steps(self) -> int:

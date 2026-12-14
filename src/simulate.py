@@ -113,6 +113,10 @@ def simulate_all(cfg: SimulationConfig, mpor: float = 0.0) -> dict[str, np.ndarr
     lookback dates t - mpor (see build_time_grid); steps are then uneven and each step uses its own
     length, so rates and FX on the monthly dates keep the same statistics.
 
+    The rate model is picked by `cfg.rate_model`:
+      - "vasicek":    Euler Vasicek with (a, b, sigma).
+      - "hull_white": exact OU for x, r = x + alpha, with alpha fitted to today's INR curve.
+
     Returns a dict with
       "time":         (n_times,)             time grid in years
       "rates":        (n_paths, n_times)     INR short rate on each path
@@ -120,9 +124,13 @@ def simulate_all(cfg: SimulationConfig, mpor: float = 0.0) -> dict[str, np.ndarr
       "main_idx":     (n_steps + 1,)         grid positions of the monthly exposure dates
       "lookback_idx": (n_steps + 1,)         grid positions of each date's lookback date (t - mpor)
     """
+    from src.rate_model import build_rate_model
     time, main_idx, lookback_idx = build_time_grid(cfg.horizon, cfg.dt, mpor)
     dts = np.diff(time)
     z_rate, z_fx = correlated_normals(cfg.n_paths, len(dts), cfg.rho, cfg.seed)
-    rates = simulate_vasicek(cfg.r0, cfg.a, cfg.b, cfg.sigma, dts, z_rate)
+    model = build_rate_model(cfg)
+    # Exact OU (HW) needs the actual time grid, not just increments; both models accept `times`.
+    rates = model.simulate(model.r0, time, z_rate)
     fx = simulate_fx_gbm(cfg.spot, rates, cfg.r_usd, cfg.sigma_fx, dts, z_fx)
-    return {"time": time, "rates": rates, "fx": fx, "main_idx": main_idx, "lookback_idx": lookback_idx}
+    return {"time": time, "rates": rates, "fx": fx, "main_idx": main_idx, "lookback_idx": lookback_idx,
+            "rate_model": cfg.rate_model}

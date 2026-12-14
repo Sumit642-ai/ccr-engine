@@ -15,7 +15,18 @@ import pandas as pd
 from src import config
 from src.config import CRORE, SimulationConfig
 from src.pricing import price_portfolio
+from src.rate_model import RateModel, VasicekModel, build_rate_model
 from src.simulate import vasicek_zcb
+
+
+def _as_model(a: float | None, b: float | None, sigma: float | None,
+              model: RateModel | None) -> RateModel:
+    """Promote positional (a, b, sigma) Vasicek args or a `model=` kwarg to a RateModel."""
+    if model is not None:
+        return model
+    if a is None or sigma is None:
+        raise TypeError("pass either `model=` or all three of a, b, sigma for Vasicek pricing")
+    return VasicekModel(a=a, b=b if b is not None else 0.0, sigma=sigma, r0=0.0)
 
 
 def stochastic_discount(rates: np.ndarray, times: np.ndarray) -> np.ndarray:
@@ -41,7 +52,8 @@ def _index_of(times: np.ndarray, targets: np.ndarray | float) -> np.ndarray:
 
 
 def swap_values_on_grid(trade: dict[str, Any], times: np.ndarray, rates: np.ndarray,
-                        a: float, b: float, sigma: float) -> np.ndarray:
+                        a: float | None = None, b: float | None = None, sigma: float | None = None,
+                        *, model: RateModel | None = None) -> np.ndarray:
     """Value of an interest rate swap for the bank on every path and every grid date. Shape (n_paths, n_times).
 
     Fixed leg: the coupons still to be paid after t, each discounted with the Vasicek bond price P(t, t_i).
@@ -56,7 +68,10 @@ def swap_values_on_grid(trade: dict[str, Any], times: np.ndarray, rates: np.ndar
     paid, so the coupon due that day is still in the value; on the final date that is the final net coupon,
     N*tau*(L - K) for pay-fixed. After maturity the value is 0. The grid may be uneven (lookback dates
     between the monthly dates); payment dates, being on the monthly grid, are looked up by value.
+
+    Pass either (a, b, sigma) positionally for Vasicek, OR `model=` for any RateModel.
     """
+    model = _as_model(a, b, sigma, model)
     n_paths, n_times = rates.shape
     freq = int(trade.get("freq", 2))
     tau = 1.0 / freq
@@ -73,17 +88,17 @@ def swap_values_on_grid(trade: dict[str, Any], times: np.ndarray, rates: np.ndar
     # Fixed leg: coupon j is still to come on every date up to and including its own payment date
     fixed_pv = np.zeros((n_paths, n_live))
     for j in pay_idx:
-        fixed_pv[:, :j + 1] += notional * fixed_rate * tau * vasicek_zcb(rates[:, :j + 1], times[:j + 1], times[j], a, b, sigma)
+        fixed_pv[:, :j + 1] += notional * fixed_rate * tau * model.zcb(rates[:, :j + 1], times[:j + 1], times[j])
 
     # Floating leg: L was fixed at the reset date that starts the period containing t; on a payment date that
     # period is the one ending today, so its coupon is still unpaid (reset = t - tau, next payment = t)
     n_reset = np.clip(np.ceil(t_live / tau - 1e-9).astype(int) - 1, 0, n_pay - 1)
     reset_t = n_reset * tau
     next_t = reset_t + tau
-    p_reset = vasicek_zcb(rates[:, _index_of(times, reset_t)], reset_t, next_t, a, b, sigma)
+    p_reset = model.zcb(rates[:, _index_of(times, reset_t)], reset_t, next_t)
     libor = (1.0 / p_reset - 1.0) / tau
-    p_next = vasicek_zcb(r_live, t_live, next_t, a, b, sigma)
-    p_end = vasicek_zcb(r_live, t_live, times[end], a, b, sigma)
+    p_next = model.zcb(r_live, t_live, next_t)
+    p_end = model.zcb(r_live, t_live, times[end])
     float_pv = notional * ((1.0 + libor * tau) * p_next - p_end)
 
     values = np.zeros((n_paths, n_times))
@@ -92,8 +107,9 @@ def swap_values_on_grid(trade: dict[str, Any], times: np.ndarray, rates: np.ndar
 
 
 def fx_forward_values_on_grid(trade: dict[str, Any], times: np.ndarray, rates: np.ndarray,
-                              fx: np.ndarray, r_usd: float, a: float, b: float,
-                              sigma: float) -> np.ndarray:
+                              fx: np.ndarray, r_usd: float,
+                              a: float | None = None, b: float | None = None, sigma: float | None = None,
+                              *, model: RateModel | None = None) -> np.ndarray:
     """Value of a USD/INR forward for the bank on every path and date. Shape (n_paths, n_times).
 
     Buying USD forward: we will receive N dollars (worth N * S_t today, discounted at the USD rate)
@@ -102,11 +118,12 @@ def fx_forward_values_on_grid(trade: dict[str, Any], times: np.ndarray, rates: n
     On the maturity date the value is the final payoff N * (S_T - K), just before settlement; after
     maturity the trade has settled and its value is 0.
     """
+    model = _as_model(a, b, sigma, model)
     n_paths, n_times = rates.shape
     maturity = trade["maturity"]
     alive = times <= maturity + 1e-9
     t = times[alive]
-    p_inr = vasicek_zcb(rates[:, alive], t, maturity, a, b, sigma)
+    p_inr = model.zcb(rates[:, alive], t, maturity)
     value = trade["notional_usd"] * (fx[:, alive] * np.exp(-r_usd * (maturity - t)) - trade["strike"] * p_inr)
     values = np.zeros((n_paths, n_times))
     values[:, alive] = value if trade["buy_usd"] else -value
@@ -120,26 +137,30 @@ def revalue_portfolio(sim: dict[str, np.ndarray], cfg: SimulationConfig) -> tupl
     from the bank's point of view. Netting later is just a sum over the last axis.
     """
     times, rates, fx = sim["time"], sim["rates"], sim["fx"]
+    model = build_rate_model(cfg)
     columns = []
     for trade in config.TRADES.values():
         if trade["type"] == "IRS":
-            columns.append(swap_values_on_grid(trade, times, rates, cfg.a, cfg.b, cfg.sigma))
+            columns.append(swap_values_on_grid(trade, times, rates, model=model))
         else:
-            columns.append(fx_forward_values_on_grid(trade, times, rates, fx, cfg.r_usd,
-                                                     cfg.a, cfg.b, cfg.sigma))
+            columns.append(fx_forward_values_on_grid(trade, times, rates, fx, cfg.r_usd, model=model))
     return np.stack(columns, axis=2), list(config.TRADES.keys())
 
 
 def price_portfolio_vasicek(cfg: SimulationConfig) -> pd.DataFrame:
-    """Today's portfolio value on the Vasicek curve at r0, compared with the Week 1 flat curve.
+    """Today's portfolio value under cfg.rate_model, compared with the Week 1 flat curve.
 
-    The simulation prices bonds with the Vasicek formula, so today's values must use it too, or
-    the simulated values would jump at t=0. Columns: value in crore on each curve and the difference.
-    Uses the same grid functions as the simulation, fed with a single path that sits at r0 and spot.
+    The column is still named `vasicek_cr` for backward compatibility (the old function and its
+    callers used that name); the values come from whichever model cfg.rate_model selects.
+
+    The simulation prices bonds with that model, so today's values must use it too, or the simulated
+    values would jump at t=0. For Hull-White the t=0 short rate is f_M(0, 0) (not cfg.r0), so we
+    read it from the model rather than cfg.
     """
+    model = build_rate_model(cfg)
     n_steps = cfg.n_steps
     times = np.arange(n_steps + 1) * cfg.dt
-    sim = {"time": times, "rates": np.full((1, n_steps + 1), cfg.r0),
+    sim = {"time": times, "rates": np.full((1, n_steps + 1), model.r0),
            "fx": np.full((1, n_steps + 1), cfg.spot)}
     values, ids = revalue_portfolio(sim, cfg)
     today = values[0, 0, :] / CRORE
@@ -172,20 +193,21 @@ def par_rate_vasicek(maturity: float, cfg: SimulationConfig, freq: int = 2) -> f
 
 
 def build_trades(scenario: str, cfg: SimulationConfig) -> dict[str, dict[str, Any]]:
-    """Return the trade dict for a named book scenario.
+    """Return the trade dict for a named book scenario, using cfg.rate_model's par rates.
 
-    "at_market":        each swap's fixed rate = today's Vasicek par rate + its SPREAD_OVER_PAR; FX strikes
+    "at_market":        each swap's fixed rate = model par rate + SPREAD_OVER_PAR; FX strikes
                         = fair forward at today's spot. This is what a desk would write TODAY.
     "legacy_7pct_book": the original 7.0% / 7.2% / 7.3% fixed rates in config.TRADES; FX strikes still
                         reset to fair forward at today's spot (FX forwards are short-dated and roll).
-    Raises ValueError on any other scenario name.
+    Under Hull-White the par rate comes from the market curve, so at-par swaps cost exactly 0.
     """
     if scenario not in ("at_market", "legacy_7pct_book"):
         raise ValueError(f"Unknown book scenario {scenario!r}: pick 'at_market' or 'legacy_7pct_book'")
+    model = build_rate_model(cfg)
     trades = {k: dict(v) for k, v in config.TRADES.items()}
     if scenario == "at_market":
         for tid, spread in config.SPREAD_OVER_PAR.items():
-            trades[tid]["fixed_rate"] = round(par_rate_vasicek(trades[tid]["maturity"], cfg) + spread, 6)
-    trades["T4"]["strike"] = round(config.fair_forward(cfg.spot, 1.0, cfg.r0, cfg.r_usd), 2)
-    trades["T5"]["strike"] = round(config.fair_forward(cfg.spot, 2.0, cfg.r0, cfg.r_usd), 2)
+            trades[tid]["fixed_rate"] = round(model.par_rate(trades[tid]["maturity"]) + spread, 6)
+    trades["T4"]["strike"] = round(config.fair_forward(cfg.spot, 1.0, model.r0, cfg.r_usd), 2)
+    trades["T5"]["strike"] = round(config.fair_forward(cfg.spot, 2.0, model.r0, cfg.r_usd), 2)
     return trades

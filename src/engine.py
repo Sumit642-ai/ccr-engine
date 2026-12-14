@@ -40,15 +40,18 @@ def _patched_trades(trades: dict[str, dict]):
 
 
 def run_simulation(scenario: str, r0: float, a: float, b: float, sigma: float, spot: float,
-                   sigma_fx: float, r_usd: float, rho: float, n_paths: int, seed: int) -> dict[str, Any]:
+                   sigma_fx: float, r_usd: float, rho: float, n_paths: int, seed: int,
+                   rate_model: str | None = None) -> dict[str, Any]:
     """Build the trades for the scenario, simulate (with the MPOR lookback grid) and revalue every trade.
 
-    Returns a self-contained dict with every numpy array the metrics step needs: monthly main-date values,
-    lookback-date values, the time grid, discount factors, simulated rates, trade ids, the trade dict, and
-    today's portfolio value on the Vasicek curve (in rupees).
+    `rate_model` picks the short-rate model ("vasicek" or "hull_white"); if None, we use the module-level
+    config.RATE_MODEL default. Returns a self-contained dict with every numpy array the metrics step
+    needs: monthly main-date values, lookback-date values, the time grid, discount factors, simulated
+    rates, trade ids, the trade dict, and today's portfolio value under the chosen model (in rupees).
     """
     cfg = SimulationConfig(r0=r0, a=a, b=b, sigma=sigma, spot=spot, sigma_fx=sigma_fx, r_usd=r_usd, rho=rho,
-                           n_paths=n_paths, seed=seed)
+                           n_paths=n_paths, seed=seed,
+                           rate_model=rate_model if rate_model is not None else config.RATE_MODEL)
     trades = build_trades(scenario, cfg)
     with _patched_trades(trades):
         v_today = float(price_portfolio_vasicek(cfg).iloc[-1]["vasicek_cr"]) * CRORE
@@ -60,7 +63,8 @@ def run_simulation(scenario: str, r0: float, a: float, b: float, sigma: float, s
     rates_main = sim["rates"][:, sim["main_idx"]]
     return {"v_main": v_main, "v_look": v_look, "times": times_main, "disc": disc_main, "rates": rates_main,
             "ids": ids, "trades": trades, "v_today": v_today, "values_all": values[:, 0, :],
-            "scenario": scenario, "cfg_params": {"spot": spot, "r_usd": r_usd}}
+            "scenario": scenario, "rate_model": cfg.rate_model,
+            "cfg_params": {"spot": spot, "r_usd": r_usd}}
 
 
 def compute_metrics(sim: dict[str, Any], use_collateral: bool, threshold: float, mta: float, mpor_bd: int,

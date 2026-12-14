@@ -1,9 +1,10 @@
 # CCR engine
 
 A Counterparty Credit Risk engine for a BBB-rated Indian corporate (ABC). Simulates INR rates
-(Vasicek) and USD/INR (correlated GBM), revalues a swap + FX forward book on every path, and
-produces exposure profiles (EE, PFE95, EPE, Effective EPE), CVA with wrong-way risk, and Basel
-SA-CCR EAD (CRE52). Shipped as a Streamlit dashboard.
+(Hull-White 1-factor, fitted exactly to today's INR zero curve; Vasicek available for comparison)
+and USD/INR (correlated GBM), revalues a swap + FX forward book on every path, and produces
+exposure profiles (EE, PFE95, EPE, Effective EPE), CVA with wrong-way risk, and Basel SA-CCR EAD
+(CRE52). Shipped as a Streamlit dashboard.
 
 **Live app:** _coming soon_ — replace with the `share.streamlit.io` URL after the first deploy.
 
@@ -31,6 +32,26 @@ At-market book, real-data calibration (r₀ = 5.61 %, b = 5.76 %, a = 0.35, σ =
 
 The legacy 7 % book scenario is also included: V today −12.07 cr, CVA near zero because exposure
 has flipped to the counterparty (would call for DVA; not implemented).
+
+## Rate model
+
+The engine supports two short-rate models, picked via the sidebar's "Rate model" radio or via
+`config.RATE_MODEL`:
+
+- **Hull-White 1-factor** (default). `dr = (theta(t) - a r) dt + sigma dW`, where `theta(t)` is
+  chosen so the model's `P(0, T)` equals today's `P_market(0, T)` at every tenor. We use the
+  decomposition `r(t) = x(t) + alpha(t)` with `x` an OU process (`x(0) = 0`), simulated with the
+  exact OU transition on the MPOR-union grid, and `alpha(t) = f_M(0, t) + sigma^2/(2 a^2) (1 - e^{-a t})^2`.
+  The market curve is a Nelson-Siegel-Svensson fit to typed FBIL/CCIL tenors in `data/inr_curve.json`
+  (with a cubic-spline fallback if NSS cannot fit to within 3 bp). Closed-form bond prices use
+  `P(t, T) = A(t, T) exp(-B(t, T) r(t))`, with `A, B` the standard HW expressions.
+- **Vasicek** (comparison). `dr = a (b - r) dt + sigma dW` with historical `a`, `b`, `sigma` from
+  `data/calibrated_params.json`. Vasicek matches `r_0` and a long-run mean, not the full curve, so
+  at-par swaps have a small residual value at `t = 0`.
+
+Historical `a` and `sigma` are kept as the default for Hull-White too. A bank would calibrate
+`sigma` (and often `a`) to INR swaption vols; these are not freely available, so we flag it in the
+code (`src/hull_white.py: sigma_source`) and leave them easy to override.
 
 ## Run locally
 
@@ -60,10 +81,13 @@ credit inputs only (spread, LGD, β) re-uses the cached simulation and finishes 
 - `app.py` — Streamlit dashboard
 - `src/engine.py` — `run_simulation` and `compute_metrics` that the app and tests call
 - `src/{pricing,simulate,revalue,exposure,cva,saccr,calibrate,config}.py` — the engine
+- `src/{curve,hull_white,rate_model}.py` — NSS/cubic zero-curve fit, Hull-White 1-factor, and the
+  thin wrapper that lets the pipeline swap between Vasicek and Hull-White
 - `scripts/{download_data.py,run_results.py}` — data refresh and CLI pipeline
 - `tests/` — pytest tests, 120 total
 - `notebooks/` — one per build week, exploratory only
 - `data/calibrated_params.json` — committed; the app reads this when the CSVs are missing
+- `data/inr_curve.json` — committed NSS fit of today's INR zero curve (Hull-White reads this)
 - `.streamlit/config.toml` — dark theme
 
 ## Data sources
@@ -108,9 +132,15 @@ not installed on Streamlit Cloud.
 
 ## Caveats & limitations
 
-- Vasicek is fitted to the OECD India 3-month interbank rate as a short-rate proxy, not the full
-  yield curve. Mean-reversion speed `a` has a wide standard error (± 0.2 on 15 years of monthly
-  data).
+- The input INR curve uses a G-sec / 3-month proxy as a stand-in for the MIBOR OIS curve, which is
+  the correct discount curve for INR IRS. The structure is the same (replace the CSV); we have not
+  typed MIBOR OIS tenors here because FBIL caps intraday use.
+- Historical `a` and `sigma` come from the OECD India 3-month interbank rate (FRED series
+  INDIR3TIB01STM) — a short-rate proxy with a wide standard error on `a` (± 0.2 on 15 years of
+  monthly data). A bank would calibrate `sigma` to INR swaption vols; those are not freely
+  available. `src/hull_white.py` exposes both parameters.
+- Vasicek, when selected, matches only `r_0` and a long-run mean, so at-par swaps have a small
+  residual value at t=0; Hull-White prices them at exactly 0.
 - Flat credit curve, no ratings migration. β is a stress dial, not a calibrated WWR correlation.
 - Monthly margining; daily margining would cut exposure further.
 - No DVA. The legacy 7 % book is deep OTM, so the CVA number nearly vanishes; the loss is on the

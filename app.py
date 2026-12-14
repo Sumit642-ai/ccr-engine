@@ -49,23 +49,25 @@ R_USD_DEFAULT = PLACEHOLDER["r_usd"]
 # ---------------------------------------------------------------- cached heavy path
 @st.cache_data(show_spinner="Simulating paths ...")
 def cached_simulation(scenario: str, r0: float, a: float, b: float, sigma: float, spot: float,
-                      sigma_fx: float, r_usd: float, rho: float, n_paths: int, seed: int) -> dict:
+                      sigma_fx: float, r_usd: float, rho: float, n_paths: int, seed: int,
+                      rate_model: str) -> dict:
     """Thin wrapper over src.engine.run_simulation for Streamlit's cache."""
-    return run_simulation(scenario, r0, a, b, sigma, spot, sigma_fx, r_usd, rho, n_paths, seed)
+    return run_simulation(scenario, r0, a, b, sigma, spot, sigma_fx, r_usd, rho, n_paths, seed,
+                          rate_model=rate_model)
 
 
 @st.cache_data(show_spinner="Computing exposure, CVA and SA-CCR ...")
 def cached_metrics(scenario: str, r0: float, a: float, b: float, sigma: float, spot: float,
                    sigma_fx: float, r_usd: float, rho: float, n_paths: int, seed: int,
-                   use_collateral: bool, threshold_cr: float, mta_cr: float, mpor_bd: int,
-                   credit_bp: float, lgd: float, beta: float) -> dict:
+                   rate_model: str, use_collateral: bool, threshold_cr: float, mta_cr: float,
+                   mpor_bd: int, credit_bp: float, lgd: float, beta: float) -> dict:
     """Simulation (cached) + metrics (cheap). The sim is reused across credit-only changes.
 
     Sidebar defaults match this function's defaults so the FIRST landing page call hits the same cache
     key: the cold-start computation then stays warm for every subsequent visitor to this deploy
     (Streamlit Cloud shares the cache across sessions within one process).
     """
-    sim = cached_simulation(scenario, r0, a, b, sigma, spot, sigma_fx, r_usd, rho, n_paths, seed)
+    sim = cached_simulation(scenario, r0, a, b, sigma, spot, sigma_fx, r_usd, rho, n_paths, seed, rate_model)
     return compute_metrics(sim, use_collateral=use_collateral, threshold=threshold_cr * CRORE, mta=mta_cr * CRORE,
                            mpor_bd=mpor_bd, credit_spread=credit_bp / 1e4, lgd=lgd, beta=beta)
 
@@ -73,8 +75,8 @@ def cached_metrics(scenario: str, r0: float, a: float, b: float, sigma: float, s
 # ---------------------------------------------------------------- sidebar
 def _reset_to_calibrated() -> None:
     """Reset every widget to its calibrated default by clearing its session_state key, then rerun."""
-    for k in ("scenario", "use_collateral", "threshold_cr", "mta_cr", "mpor_bd", "credit_bp", "lgd",
-              "beta", "sigma_mult", "sigma_fx_mult", "n_paths", "seed"):
+    for k in ("scenario", "rate_model", "use_collateral", "threshold_cr", "mta_cr", "mpor_bd", "credit_bp",
+              "lgd", "beta", "sigma_mult", "sigma_fx_mult", "n_paths", "seed"):
         st.session_state.pop(k, None)
     st.rerun()
 
@@ -86,7 +88,13 @@ with st.sidebar:
 
     st.subheader("Book")
     scenario = st.radio("Scenario", ["at_market", "legacy_7pct_book"], key="scenario",
-                        help="at_market: fixed rates = today's Vasicek par rate + spread. legacy: original 7-7.3%.")
+                        help="at_market: fixed rates = today's par rate + spread. legacy: original 7-7.3%.")
+
+    st.subheader("Rate model")
+    rate_model = st.radio("Short-rate model", ["hull_white", "vasicek"], key="rate_model",
+                          help="hull_white: fitted exactly to today's INR zero curve. vasicek: simple "
+                               "mean-reverting rate with a historical long-run level (does not match "
+                               "the curve exactly).")
 
     st.subheader("CSA")
     use_collateral = st.checkbox("Collateral on", value=True, key="use_collateral")
@@ -117,7 +125,8 @@ params = {k: DEFAULTS.get(k, PLACEHOLDER[k]) for k in ("r0", "a", "b", "sigma", 
 metrics = cached_metrics(scenario=scenario, r0=params["r0"], a=params["a"], b=params["b"],
                          sigma=params["sigma"] * sigma_mult, spot=params["spot"],
                          sigma_fx=params["sigma_fx"] * sigma_fx_mult, r_usd=R_USD_DEFAULT, rho=params["rho"],
-                         n_paths=int(n_paths), seed=int(seed), use_collateral=use_collateral,
+                         n_paths=int(n_paths), seed=int(seed), rate_model=rate_model,
+                         use_collateral=use_collateral,
                          threshold_cr=float(threshold_cr), mta_cr=float(mta_cr), mpor_bd=int(mpor_bd),
                          credit_bp=float(credit_bp), lgd=float(lgd), beta=float(beta))
 
@@ -127,7 +136,7 @@ st.title("CCR Engine: ABC Steel")
 st.markdown("Monte Carlo counterparty credit risk, CVA and Basel SA-CCR for an INR swap + FX book.")
 st.caption("About: source on [github.com/Sumit642-ai/ccr-engine]"
            "(https://github.com/Sumit642-ai/ccr-engine).")
-st.caption(f"Scenario: **{scenario}** | main case: **{metrics['main_case']}** | "
+st.caption(f"Scenario: **{scenario}** | model: **{rate_model}** | main case: **{metrics['main_case']}** | "
            f"paths: {int(n_paths):,} | seed: {int(seed)}")
 
 cva_main = metrics["cva"][metrics["main_case"]]
