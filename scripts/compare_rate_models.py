@@ -12,9 +12,11 @@ import numpy as np
 import pandas as pd
 
 from src import config
-from src.config import CRORE, LGD, MPOR_YEARS, SimulationConfig
+from src.config import CRORE, LGD, MPOR_YEARS, SPREAD_OVER_PAR, SimulationConfig
 from src.curve import default_curve
 from src.engine import compute_metrics, run_simulation
+from src.rate_model import build_rate_model
+from src.revalue import build_trades
 
 
 SCENARIO = "at_market"
@@ -22,7 +24,8 @@ N_PATHS = 4000
 
 
 def _run(model_name: str) -> dict:
-    cfg = config  # noqa  (keep the alias for readability)
+    import os
+    os.environ["CCR_ALLOW_DEMO_CURVE"] = "1"                         # dev; remove once real CSV is added
     sim_cfg = SimulationConfig(n_paths=N_PATHS, rate_model=model_name)
     sim = run_simulation(SCENARIO, r0=sim_cfg.r0, a=sim_cfg.a, b=sim_cfg.b, sigma=sim_cfg.sigma,
                          spot=sim_cfg.spot, sigma_fx=sim_cfg.sigma_fx, r_usd=sim_cfg.r_usd,
@@ -34,9 +37,47 @@ def _run(model_name: str) -> dict:
     return {"sim": sim, "metrics": metrics}
 
 
+def _reconcile_swaps() -> pd.DataFrame:
+    """Per-swap reconciliation under each model: par rate, actual rate, spread, side, PV in crore.
+
+    This is the diagnostic that pinned the FX-strike bug: for swaps the PV at t=0 is exactly
+    N * A * sign * spread, so if the numbers line up here but the portfolio total doesn't, the bug
+    must be on the FX side.
+    """
+    rows = []
+    for model_name in ("vasicek", "hull_white"):
+        cfg = SimulationConfig(n_paths=1, rate_model=model_name)
+        trades = build_trades("at_market", cfg)
+        model = build_rate_model(cfg)
+        for tid, spread in SPREAD_OVER_PAR.items():
+            t = trades[tid]
+            tau = 1.0 / int(t["freq"])
+            n = int(round(t["maturity"] / tau))
+            pay_times = tau * np.arange(1, n + 1)
+            dfs = np.array([float(model.zcb(model.r0, 0.0, tp)) for tp in pay_times])
+            annuity = tau * dfs.sum()
+            sign = 1.0 if not t["pay_fixed"] else -1.0
+            pv_cr = t["notional"] * sign * spread * annuity / CRORE
+            rows.append({"Model": model_name, "Trade": tid,
+                         "Par rate (%)": model.par_rate(t["maturity"]) * 100,
+                         "Fixed rate (%)": t["fixed_rate"] * 100,
+                         "Spread (bp)": spread * 1e4,
+                         "Side": "pay fixed" if t["pay_fixed"] else "receive fixed",
+                         "PV (cr)": pv_cr})
+    return pd.DataFrame(rows)
+
+
 def main() -> None:
-    curve = default_curve()
+    curve = default_curve(demo=True)                                  # dev run; prod uses real CSV
     y10_market = float(curve.yield_at(10.0)) * 100
+    print(f"Curve source: method = {curve.method}; max fit error = {curve.max_error_bp():.2f} bp")
+    if curve.method == "nss" and curve.residuals_bp is not None:
+        for t, r in zip(curve.tenors, curve.residuals_bp):
+            print(f"  T = {t:5.2f}y  residual = {r:+.2f} bp")
+    print()
+    print("Per-swap reconciliation (at_market, PV = N * A * spread_sign):")
+    print(_reconcile_swaps().round(4).to_string(index=False, float_format=lambda x: f"{x:.4f}"))
+    print()
     results = {name: _run(name) for name in ("vasicek", "hull_white")}
 
     # Per-trade V today

@@ -100,9 +100,12 @@ def build_rate_model(cfg) -> RateModel:
     if name == "vasicek":
         return VasicekModel(a=cfg.a, b=cfg.b, sigma=cfg.sigma, r0=cfg.r0)
     if name == "hull_white":
+        import os
         from src.curve import default_curve
         from src.hull_white import HullWhite
-        curve = default_curve()
+        # Honour the CCR_ALLOW_DEMO_CURVE env var so CI and local dev can run without a real curve;
+        # production callers who do not set it will get a clear error pointing at data/inr_curve_YYYYMMDD.csv.
+        curve = default_curve(demo=os.environ.get("CCR_ALLOW_DEMO_CURVE") == "1")
         hw = HullWhite(a=cfg.a, sigma=cfg.sigma, curve=curve)
         r0 = float(curve.forward(0.0))                   # r(0) = f_M(0, 0) in HW
         return HullWhiteModel(hw=hw, r0=r0)

@@ -208,6 +208,12 @@ def build_trades(scenario: str, cfg: SimulationConfig) -> dict[str, dict[str, An
     if scenario == "at_market":
         for tid, spread in config.SPREAD_OVER_PAR.items():
             trades[tid]["fixed_rate"] = round(model.par_rate(trades[tid]["maturity"]) + spread, 6)
-    trades["T4"]["strike"] = round(config.fair_forward(cfg.spot, 1.0, model.r0, cfg.r_usd), 2)
-    trades["T5"]["strike"] = round(config.fair_forward(cfg.spot, 2.0, model.r0, cfg.r_usd), 2)
+    # No-arbitrage FX forward: K = S * P_usd(0, T) / P_inr(0, T). The INR bond price comes from the
+    # active rate model, so under Vasicek this is Vasicek's P(0, T) and under Hull-White it matches
+    # today's market curve exactly. Without this fix, HW used a flat INR rate (f_M(0, 0)) and left a
+    # residual value on T4 / T5 at t = 0.
+    import math
+    for tid, T in (("T4", 1.0), ("T5", 2.0)):
+        p_inr = float(model.zcb(model.r0, 0.0, T))
+        trades[tid]["strike"] = round(cfg.spot * math.exp(-cfg.r_usd * T) / p_inr, 2)
     return trades

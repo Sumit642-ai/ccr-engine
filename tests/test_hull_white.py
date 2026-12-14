@@ -58,8 +58,9 @@ def test_sigma_zero_collapses_to_forward_curve():
 
 
 # ----------------------------------------------------------- at-par swap worth 0 under HW
-def test_at_par_swap_is_zero_today_under_hull_white():
+def test_at_par_swap_is_zero_today_under_hull_white(monkeypatch):
     """A new swap at the HW par rate (which equals the market par rate) is worth exactly 0 at t=0."""
+    monkeypatch.setenv("CCR_ALLOW_DEMO_CURVE", "1")
     cfg = replace(CFG_HW, n_paths=1, horizon=5.0)
     model = build_rate_model(cfg)
     par = model.par_rate(5.0, freq=2)
@@ -73,8 +74,9 @@ def test_at_par_swap_is_zero_today_under_hull_white():
 
 
 # ---------------------------------------------------------------- martingale test
-def test_martingale_check_discounted_bond_is_constant_in_mean():
+def test_martingale_check_discounted_bond_is_constant_in_mean(monkeypatch):
     """Under HW, E[D(0,T) * P(T, T + s)] should equal P_M(0, T + s) when T + s = horizon."""
+    monkeypatch.setenv("CCR_ALLOW_DEMO_CURVE", "1")
     cfg = replace(CFG_HW, n_paths=40_000, horizon=3.0, seed=7)
     sim = simulate_all(cfg, mpor=0.0)
     times, rates = sim["time"], sim["rates"]
@@ -90,7 +92,8 @@ def test_martingale_check_discounted_bond_is_constant_in_mean():
 
 
 # ----------------------------------------------------- end-to-end pipeline runs under HW
-def test_simulate_all_and_revalue_run_under_hull_white():
+def test_simulate_all_and_revalue_run_under_hull_white(monkeypatch):
+    monkeypatch.setenv("CCR_ALLOW_DEMO_CURVE", "1")
     cfg = replace(CFG_HW, n_paths=1000, horizon=10.0)              # full horizon for T3's 10y maturity
     trades = build_trades("at_market", cfg)
     original = config.TRADES
@@ -107,7 +110,8 @@ def test_simulate_all_and_revalue_run_under_hull_white():
         config.TRADES = original
 
 
-def test_build_rate_model_picks_hull_white():
+def test_build_rate_model_picks_hull_white(monkeypatch):
+    monkeypatch.setenv("CCR_ALLOW_DEMO_CURVE", "1")
     cfg = replace(CFG_HW, rate_model="hull_white")
     model = build_rate_model(cfg)
     assert isinstance(model, HullWhiteModel)
@@ -118,3 +122,40 @@ def test_build_rate_model_picks_vasicek_by_default():
     cfg = SimulationConfig(n_paths=10)
     model = build_rate_model(cfg)
     assert model.name == "vasicek"
+
+
+# --------------------- invariant: at_market swap PV = -N * spread * A (pay-fixed sign)
+@pytest.mark.parametrize("model_name", ["vasicek", "hull_white"])
+def test_at_market_swap_pv_equals_spread_times_annuity(monkeypatch, model_name):
+    """For every at_market swap: PV(t=0) = N * A * (spread if receive-fixed else -spread).
+
+    A = tau * sum_i P(0, t_i) is the model's fixed-leg annuity; spread = SPREAD_OVER_PAR[tid].
+    This holds exactly because the par rate and the pricing both use the same model bond prices.
+    Tolerance: 1e-6 crore = ten paise.
+    """
+    monkeypatch.setenv("CCR_ALLOW_DEMO_CURVE", "1")
+    cfg = replace(CFG_HW, n_paths=1, horizon=10.0, rate_model=model_name)
+    trades = build_trades("at_market", cfg)
+    model = build_rate_model(cfg)
+    n_steps = cfg.n_steps
+    times = np.arange(n_steps + 1) * cfg.dt
+    rates = np.full((1, n_steps + 1), model.r0)
+
+    for tid in config.SPREAD_OVER_PAR:
+        trade = trades[tid]
+        v = swap_values_on_grid(trade, times, rates, model=model)
+        N, T, tau = trade["notional"], trade["maturity"], 1.0 / int(trade["freq"])
+        n = int(round(T / tau))
+        pay_times = tau * np.arange(1, n + 1)
+        dfs = np.array([float(model.zcb(model.r0, 0.0, t)) for t in pay_times])
+        annuity = tau * dfs.sum()
+        # Use the ACTUAL applied spread = stored fixed rate - model par rate (build_trades rounds the
+        # fixed rate to 6 dp, so a 1e-4 bp rounding on a 100 cr * 5y annuity moves PV by ~Rs 4k).
+        applied_spread = trade["fixed_rate"] - model.par_rate(T)
+        sign = 1.0 if not trade["pay_fixed"] else -1.0                   # receive-fixed is +, pay-fixed is -
+        expected_cr = N * sign * applied_spread * annuity / 1e7
+        actual_cr = float(v[0, 0]) / 1e7
+        assert actual_cr == pytest.approx(expected_cr, abs=1e-6), (
+            f"{tid} ({model_name}): PV={actual_cr:.6f} cr, expected={expected_cr:.6f} cr "
+            f"(N*A*spread, pay-fixed sign)"
+        )

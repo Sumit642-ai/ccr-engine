@@ -69,31 +69,38 @@ def test_tables_shapes(placeholder_metrics):
 # ------------------------------------------------------------ match run_results.py (10k paths, seed 42)
 # These numbers come from scripts/run_results.py using the same placeholder inputs. The engine must
 # not introduce drift. Same seed and same code -> exact match.
+# Vasicek pipeline, legacy_7pct_book, 10k paths, seed 42. Refreshed after the FX-forward strike fix:
+# strikes now use the model's P_inr(0, T) rather than a flat exp(-r0 T), which shifts V today by ~0.004 cr
+# on the placeholder book and nothing meaningfully elsewhere.
 EXPECTED_PLACEHOLDER = {
-    "v_today_cr": -0.6943,
+    "v_today_cr": -0.6987,
     "peak_ee_netted_cr": 2.4286,
-    "peak_ee_collat_cr": 1.6704,
-    "peak_pfe95_collat_cr": 5.7851,
-    "epe_collat_cr": 1.1332,
-    "eepe_netted_cr": 1.1953,
-    "eepe_collat_cr": 1.0544,
-    "cva_no_netting_cr": 0.3195,
-    "cva_netted_cr": 0.2158,
+    "peak_ee_collat_cr": 1.6706,
+    "peak_pfe95_collat_cr": 5.7839,
+    "epe_collat_cr": 1.1330,
+    "eepe_netted_cr": 1.1934,
+    "eepe_collat_cr": 1.0529,
+    "cva_no_netting_cr": 0.3194,
+    "cva_netted_cr": 0.2157,
     "cva_collat_cr": 0.1772,
     "cs01_cr_bp": 0.0006,
-    "cva_beta_05_cr": 0.2728,
-    "cva_beta_10_cr": 0.3696,
-    "saccr_unm_cr": 7.6940,
-    "saccr_m_cr": 7.6940,
-    "imm_eepe_collat_cr": 1.4762,
+    "cva_beta_05_cr": 0.2727,
+    "cva_beta_10_cr": 0.3695,
+    "saccr_unm_cr": 7.6912,
+    "saccr_m_cr": 7.6912,
+    "imm_eepe_collat_cr": 1.4741,
 }
 
 
 def test_matches_run_results_placeholder_legacy_10k_seed_42():
     """Placeholder parameters, legacy book, 10,000 paths, seed 42: the engine reproduces run_results.py."""
     p = {**config.PLACEHOLDER}
+    # Pin to Vasicek: EXPECTED_PLACEHOLDER was frozen under the Vasicek pipeline. Hull-White would
+    # give different (and more realistic) FX strikes via the market curve; its baseline lives in
+    # the Hull-White comparison script, not in these frozen numbers.
     sim = run_simulation("legacy_7pct_book", p["r0"], p["a"], p["b"], p["sigma"], p["spot"],
-                         p["sigma_fx"], p["r_usd"], p["rho"], n_paths=10000, seed=42)
+                         p["sigma_fx"], p["r_usd"], p["rho"], n_paths=10000, seed=42,
+                         rate_model="vasicek")
     m = compute_metrics(sim, True, config.CSA["threshold"], config.CSA["mta"], 10, CREDIT_SPREAD, LGD, 0.5)
     main = m["main_case"]
 

@@ -69,12 +69,23 @@ def test_build_trades_at_market_portfolio_v_today_is_small():
     assert abs(V_cr) < 2.0                                       # within ~2 cr on 227 cr of swap notional
 
 
-def test_build_trades_updates_fx_strikes_to_fair_forward_at_todays_spot():
-    cfg = replace(CFG, spot=92.0, r0=0.056, r_usd=0.045)
+def test_build_trades_updates_fx_strikes_to_model_implied_fair_forward():
+    """FX strike = S * P_usd(0, T) / P_inr(0, T) using the active rate model's INR bond price.
+
+    Under Vasicek the INR bond price is Vasicek's closed form; under HW it equals the market curve.
+    The old assertion used a FLAT INR rate (fair_forward) which only matches Vasicek when
+    sigma -> 0 and a -> 0 -- it broke the HW FX pricing by ~0.3 cr per trade.
+    """
+    import math
+    from src.rate_model import build_rate_model
+    cfg = replace(CFG, spot=92.0, r0=0.056, r_usd=0.045, rate_model="vasicek")
+    model = build_rate_model(cfg)
     for scenario in ("at_market", "legacy_7pct_book"):
         trades = build_trades(scenario, cfg)
-        assert trades["T4"]["strike"] == pytest.approx(round(config.fair_forward(92.0, 1.0, 0.056, 0.045), 2))
-        assert trades["T5"]["strike"] == pytest.approx(round(config.fair_forward(92.0, 2.0, 0.056, 0.045), 2))
+        for tid, T in (("T4", 1.0), ("T5", 2.0)):
+            p_inr = float(model.zcb(model.r0, 0.0, T))
+            expected = round(92.0 * math.exp(-0.045 * T) / p_inr, 2)
+            assert trades[tid]["strike"] == pytest.approx(expected)
 
 
 def test_build_trades_unknown_scenario_raises():

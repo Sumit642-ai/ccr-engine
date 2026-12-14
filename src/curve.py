@@ -196,25 +196,46 @@ def load_curve_json(path: str | Path) -> MarketCurve:
     return MarketCurve(np.array(payload["tenors"]), np.array(payload["yields"]), method=payload["method"])
 
 
-# -------------------------- default curve loader for config / engine
-DEFAULT_CURVE_FILENAMES = ("inr_curve.json", "inr_curve_sample.csv", "inr_curve.csv")
+# ------------------------------- default curve loader for config / engine
+def default_curve(data_dir: Path | None = None, *, demo: bool = False) -> MarketCurve:
+    """Load today's INR zero curve for Hull-White.
 
+    Expected layout:
+      data/inr_curve_YYYYMMDD.csv    - real FBIL/CCIL yields the user has typed in; this is what the
+                                       engine uses. We pick the latest-dated file matching this pattern.
+      data/demo/inr_curve_sample.*   - plausible-shaped sample numbers I made up for development; they
+                                       match the FORMAT of real FBIL/CCIL yields but are not real market
+                                       data. The loader REFUSES to use them unless demo=True is passed
+                                       (or the caller set the env var CCR_ALLOW_DEMO_CURVE=1), so the
+                                       production engine never silently runs on synthetic numbers.
 
-def default_curve(data_dir: Path | None = None) -> MarketCurve:
-    """Pick up the curve: JSON (committed) if present, else fit the first CSV matching tenor patterns.
-
-    Order: inr_curve.json (committed) -> inr_curve_sample.csv (demo) -> any data/inr_curve_*.csv the user drops in.
+    Raises FileNotFoundError if no real curve is present and demo=False.
     """
+    import os
     if data_dir is None:
         from src import config
         data_dir = config.DATA_DIR
     data_dir = Path(data_dir)
-    for name in DEFAULT_CURVE_FILENAMES:
-        p = data_dir / name
-        if p.exists():
-            return load_curve_json(p) if p.suffix == ".json" else build_curve(p)
-    # Fall back to glob for any user-supplied CSV
-    for p in sorted(data_dir.glob("inr_curve_*.csv")):
-        return build_curve(p)
-    raise FileNotFoundError(f"No INR curve found in {data_dir}: "
-                            f"expected one of {DEFAULT_CURVE_FILENAMES} or inr_curve_*.csv")
+
+    # Real curves: data/inr_curve_YYYYMMDD.csv (latest date wins).
+    real = sorted(data_dir.glob("inr_curve_[0-9]*.csv"))
+    if real:
+        return build_curve(real[-1])
+
+    allow_demo = demo or os.environ.get("CCR_ALLOW_DEMO_CURVE") == "1"
+    if not allow_demo:
+        raise FileNotFoundError(
+            "No real INR curve found. Add data/inr_curve_YYYYMMDD.csv with FBIL/CCIL zero yields "
+            "(columns: tenor_years, yield_pct). To run on the development sample in data/demo/ "
+            "pass demo=True or set CCR_ALLOW_DEMO_CURVE=1; those numbers are placeholders, not real."
+        )
+    demo_dir = data_dir / "demo"
+    p_json = demo_dir / "inr_curve_sample.json"
+    if p_json.exists():
+        return load_curve_json(p_json)
+    p_csv = demo_dir / "inr_curve_sample.csv"
+    if p_csv.exists():
+        return build_curve(p_csv)
+    raise FileNotFoundError(
+        f"No INR curve found: no data/inr_curve_YYYYMMDD.csv and no demo file in {demo_dir}"
+    )
