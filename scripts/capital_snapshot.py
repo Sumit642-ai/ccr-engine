@@ -105,13 +105,13 @@ def main(argv: list[str] | None = None) -> int:
     freq = 2
     pay_times = (1 / freq) * np.arange(1, int(round(tenor_years * freq)) + 1)
     dfs = np.array([float(model.zcb(model.r0, 0.0, t)) for t in pay_times])
-    notional = swap_notional_to_offset_delta(float(tenor_series.loc[top_tenor]),
-                                               par_rate=model.par_rate(tenor_years, freq),
-                                               maturity=tenor_years,
-                                               discount_factors=dfs, freq=freq)
-    print(f"\nHedge sizing: receive-fixed INR swap at {top_tenor} to offset the {top_tenor} IR delta")
-    print(f"  notional = delta / (1bp x annuity) = {notional / CRORE:+.2f} cr "
-          f"(positive = receive-fixed, negative = pay-fixed)")
+    hs = swap_notional_to_offset_delta(float(tenor_series.loc[top_tenor]),
+                                         par_rate=model.par_rate(tenor_years, freq),
+                                         maturity=tenor_years,
+                                         discount_factors=dfs, freq=freq)
+    print(f"\nHedge sizing: {hs['direction']} INR swap at {top_tenor} to offset the {top_tenor} IR delta")
+    print(f"  annuity for N=1 (used in sizing)   = {hs['annuity_per_unit']:.4f} rupees/rupee of notional")
+    print(f"  notional = delta / (1 bp x annuity) = {abs(hs['notional']) / CRORE:,.2f} cr {hs['direction']}")
 
     # ---- Full per-CP table
     full = per_cp_hedge_table(per_cp, ba, book["csas"])

@@ -508,16 +508,17 @@ if page == "CVA risk & capital":
         pay_times = (1 / freq_hs) * _np.arange(1, int(round(tenor_years * freq_hs)) + 1)
         dfs_hs = _np.array([float(model_hs.zcb(model_hs.r0, 0.0, t)) for t in pay_times])
         delta_top = float(ladder.loc[top_tenor]) if top_tenor else 0.0
-        notional_hs = swap_notional_to_offset_delta(delta_top,
-                                                     par_rate=model_hs.par_rate(tenor_years, freq_hs),
-                                                     maturity=tenor_years,
-                                                     discount_factors=dfs_hs, freq=freq_hs)
+        hs = swap_notional_to_offset_delta(delta_top,
+                                             par_rate=model_hs.par_rate(tenor_years, freq_hs),
+                                             maturity=tenor_years,
+                                             discount_factors=dfs_hs, freq=freq_hs)
         st.markdown(f"**Top IR tenor by |delta|: {top_tenor}**  "
-                    f"(pay-fix INR swap there flattens the ladder).")
-        st.info(f"**Hedge sizing**: swap notional to offset the {top_tenor} bucket = "
-                f"**{notional_hs / CRORE:+.2f} cr** "
-                f"(positive = receive-fixed, negative = pay-fixed). "
-                f"Formula: `delta / (1bp x annuity)`.")
+                    f"(the IR delta is positive, so CVA rises when rates rise and the hedge "
+                    f"must GAIN when rates rise -> **pay-fixed** INR swap).")
+        st.info(f"**Hedge sizing**: {hs['direction']} INR swap at {top_tenor} = "
+                f"**{abs(hs['notional']) / CRORE:,.2f} cr notional**. "
+                f"Annuity used (N=1): {hs['annuity_per_unit']:.4f}. "
+                f"Formula: `|delta| / (1 bp x annuity)`.")
     with c_cap:
         st.markdown("**Capital hedge (top 5 by SCVA)**")
         st.caption("Reflects BA-CVA SA-CCR EAD and sector RW - what moves the capital charge most.")

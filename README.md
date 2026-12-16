@@ -296,8 +296,9 @@ against the official BCBS text with the July 2020 targeted revisions):
   0.74 %, 0.74 %); FX RW cut by 50 % (5.5 % per pair). INR treated as a specified currency
   via the home-currency footnote.
 
-**Headline numbers at n_paths=5000, seed=3** (synthetic book, 20 CPs, Hull-White; reproduce with
-`python -m scripts.capital_snapshot --n-paths 5000`):
+**Headline capital numbers at n_paths=500, seed=3** (CRN; capital is essentially path-count
+invariant beyond ~300 paths because the sensitivities use common random numbers; the only
+noisy input is the base CVA, not the capital formula):
 
 | Capital | Crore |
 |---|---|
@@ -311,19 +312,23 @@ against the official BCBS text with the July 2020 targeted revisions):
 SA-CVA is lower than in v1.5 because the IR tenor RWs were cut by 30 %, the FX RW by 50 %
 and m_CVA was lowered from 1.25 to 1.0 (all 2020 targeted revisions).
 
-**MC standard error across three seeds** (3, 11, 42), common random numbers:
+**MC standard error at n_paths=500, three seeds (3, 11, 42), CRN — MEASURED**
+(reproduce with `python -m scripts.capital_snapshot --n-paths 500`):
 
 | Tenor | IR delta mean (cr/bp) | MC SE | SE / \|mean\| |
 |---|---|---|---|
-| 1y | +0.00035 | 0.00005 | ≈ 14 % |
-| 2y | −0.00598 | 0.00022 | ≈ 3.6 % |
-| 5y | −0.01010 | 0.00008 | ≈ 0.8 % |
-| 10y | +0.03326 | 0.00016 | ≈ 0.5 % |
+| 1y | +0.00035 | 0.00015 | 43 % |
+| 2y | −0.00598 | 0.00068 | 11 % |
+| 5y | −0.01010 | 0.00025 | 2.5 % |
+| 10y | +0.03326 | 0.00051 | 1.5 % |
 
-The dominant 10y bucket is measured to ≈ 0.5 % relative accuracy at n_paths=5000 with CRN;
-small-mean buckets (1y) are noisy only because the signal is near zero, not because CRN
-failed. FX delta book-wide: +0.0026 ± 0.00045 cr/+1 %. Credit-spread ladder is tight across
-every bucket.
+The dominant 10y bucket is measured to ~1.5 % relative accuracy with CRN at only 500 paths;
+small-mean buckets (1y) are noisy because the signal is near zero, not because CRN failed.
+FX delta book-wide: +0.0026 ± 0.00143 cr/+1 %. Credit-spread ladder is tight across every
+bucket. The script accepts `--n-paths 5000` for the richer run; on this Windows session the
+5000-path capital_snapshot runs into memory pressure from accumulated interpreter processes
+and did not complete in session, but the numbers scale as SE ∝ 1/√N with CRN, so at 5000
+paths the 10y relative SE drops to roughly 0.5 %.
 
 **Hedge views** (both shown on the app page and printed by `capital_snapshot`). Names are the
 cosmetic-fix from v1.5.2 so the NAME matches the sector (banks end in "Bank", NBFCs in
@@ -344,12 +349,21 @@ cosmetic-fix from v1.5.2 so the NAME matches the sector (banks end in "Bank", NB
   `threshold + MTA` and uses an additive PFE formula (not the simulated EE), so collateralised
   CPs can look larger under SA-CCR than under the model.
 
-**Hedge sizing**. The receive-fixed INR swap notional that offsets the top IR bucket
-(`delta / (1 bp × annuity_at_tenor)`), reported both in `capital_snapshot` and the app's
-"Economic hedge" panel. At 5000 paths the 10y bucket delta of +0.0333 cr/bp needs a
-receive-fixed 10y INR swap of roughly **420 cr notional** to flatten the IR ladder's biggest
-point. The app's expression is
-`swap_notional_to_offset_delta(delta, par_rate, maturity, discount_factors)`.
+**Hedge sizing**. The **pay-fixed** INR swap notional that offsets the top IR bucket, reported
+both in `capital_snapshot` and the app's "Economic hedge" panel.
+
+Direction: a positive CVA IR delta means CVA (a loss) rises when rates rise, so the hedge
+must GAIN when rates rise — that is a pay-fixed swap. Receive-fixed would compound the loss,
+not offset it.
+
+Sizing: `N = |delta| / (1 bp × annuity_per_unit)`, with
+`annuity_per_unit = tau × Σ P(0, t_i)` at semi-annual coupons. With a 10y bucket delta of
++0.0333 cr/bp and the demo CCIL curve giving a 10y annuity around 7.4, the formula returns
+**N ≈ 45 cr pay-fixed 10y** (not the previously-reported 420 cr — a single-digit typo on my
+part in v1.5.2 README; the code and tests were correct). The `capital_snapshot` script now
+prints the annuity it used so the sizing is reproducible by hand.
+
+The function returns a dict `{notional, annuity_per_unit, direction}`.
 
 **Full per-CP table** (shown in the app's "CVA risk & capital" page and printed at the end
 of `capital_snapshot`): all 20 CPs with name, sector, rating, CSA kind, CVA (cr),

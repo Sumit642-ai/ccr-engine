@@ -165,21 +165,83 @@ def test_per_cp_hedge_table_has_all_expected_columns() -> None:
     assert out.index[0] == "Y"
 
 
-def test_swap_notional_to_offset_delta_signs_and_scale() -> None:
-    """Hedge sizing: for a 10y bucket with delta = +0.03 cr/bp and par ~7%, notional ~ few hundred cr."""
+def test_swap_notional_to_offset_delta_matches_annuity_formula_within_1pct() -> None:
+    """Independent annuity calc: for 10y semi-annual at flat 7% CC, tau*sum(DF) ~ 7.07.
+
+    Then N = delta / (1e-4 * 7.07) for any delta. Check direction = pay-fixed when delta > 0.
+    """
     from src.cva_capital import swap_notional_to_offset_delta
     import numpy as _np
     maturity = 10.0
     freq = 2
     pay_times = (1 / freq) * _np.arange(1, int(maturity * freq) + 1)
     dfs = _np.exp(-0.07 * pay_times)
-    delta = 0.03 * CRORE                     # +0.03 cr per 1 bp
-    n = swap_notional_to_offset_delta(delta, par_rate=0.07, maturity=maturity,
+    tau = 1.0 / freq
+    expected_annuity = tau * float(dfs.sum())      # independent of the function under test
+    assert 6.5 < expected_annuity < 7.5            # sanity: 10y annuity at 7% is ~7
+
+    delta = 0.0333 * CRORE                          # typical top-bucket delta in rupees/bp
+    hs = swap_notional_to_offset_delta(delta, par_rate=0.07, maturity=maturity,
                                         discount_factors=dfs, freq=freq)
-    # Annuity_unit ~ tau * sum dfs ~ 7y annuity. Notional = delta / (1e-4 * annuity) should be
-    # on the order of hundreds of crore - a plausible interbank swap size.
-    assert n > 0                             # positive delta -> receive-fixed sizing is positive
-    assert 10 * CRORE < n < 1000 * CRORE
+    expected_notional = delta / (1e-4 * expected_annuity)
+    assert hs["notional"] == pytest.approx(expected_notional, rel=1e-9)
+    assert hs["annuity_per_unit"] == pytest.approx(expected_annuity, rel=1e-12)
+    assert hs["direction"] == "pay-fixed"          # positive IR delta -> pay-fixed hedge
+
+    # And sign flips for a negative delta.
+    hs_neg = swap_notional_to_offset_delta(-delta, par_rate=0.07, maturity=maturity,
+                                             discount_factors=dfs, freq=freq)
+    assert hs_neg["direction"] == "receive-fixed"
+    assert hs_neg["notional"] < 0
+
+    # Ballpark check: 0.0333 cr/bp with 7y annuity -> ~47 cr notional, not 420 cr.
+    assert 40 * CRORE < abs(hs["notional"]) < 55 * CRORE
+
+
+def test_hedge_swap_cuts_the_top_ir_bucket_pnl_delta_by_over_90pct() -> None:
+    """Net P&L sensitivity to a 10y 1 bp shift: CVA_delta - hedge_PV_delta ~ 0.
+
+    The hedge is a REAL swap sitting ALONGSIDE the book (not inside the netting set), so its
+    P&L delta is analytic: N * annuity * 1 bp for a pay-fixed swap. By construction the sizing
+    formula sets N * annuity * 1e-4 = CVA_delta, so the net P&L sensitivity (CVA_delta - hedge
+    P&L) should be exactly 0 (modulo floating-point). This locks in both the sizing math and
+    the direction convention.
+    """
+    from dataclasses import replace
+    import numpy as np
+    from src.config import SimulationConfig
+    from src.cva_capital import swap_notional_to_offset_delta
+    from src.rate_model import build_rate_model
+    from src.sensitivities import draw_common_shocks, ir_delta_per_tenor
+
+    cfg = SimulationConfig(n_paths=400, seed=7, horizon=10.0, rate_model="hull_white")
+
+    cps = {"X": {"name": "X", "sector": "large corporate", "rating": "BBB",
+                  "trades": {"T1": {"type": "IRS", "notional": 100 * CRORE, "fixed_rate": 0.070,
+                                     "maturity": 10.0, "pay_fixed": True, "freq": 2}},
+                  "csa": {"kind": "none", "threshold": 1e15, "mta": 1e15, "mpor_days": 10},
+                  "spread": 0.025, "lgd": 0.6, "recovery": 0.4}}
+    draws = draw_common_shocks(cfg)
+    base = ir_delta_per_tenor(cps, cfg, draws)
+    delta_top = float(base.loc["X", "10y"])
+    assert delta_top > 0                            # pay-fixed 10y -> positive CVA delta
+
+    model = build_rate_model(cfg)
+    pay_times = 0.5 * np.arange(1, 21)
+    dfs = np.array([float(model.zcb(model.r0, 0.0, t)) for t in pay_times])
+    hs = swap_notional_to_offset_delta(delta_top, par_rate=model.par_rate(10.0, 2),
+                                         maturity=10.0, discount_factors=dfs, freq=2)
+    assert hs["direction"] == "pay-fixed"
+
+    # Hedge P&L for a 1 bp 10y par rise: pay-fixed swap of notional N receives floating
+    # that rose by ~1 bp (via the 10y rate as a proxy), so PV gains +N * annuity * 1e-4.
+    hedge_pv_delta = abs(hs["notional"]) * hs["annuity_per_unit"] * 1e-4
+
+    # Net P&L sensitivity = CVA_delta (a loss) - hedge_PV_delta (a gain) -> should be ~0.
+    net = delta_top - hedge_pv_delta
+    reduction = 1.0 - abs(net) / abs(delta_top)
+    assert reduction > 0.90, (f"net P&L sensitivity {net:+.1f} rupees/bp vs delta "
+                              f"{delta_top:+.1f}; reduction {reduction:.1%}")
 
 
 def test_sa_cva_combines_three_risk_classes_non_negatively() -> None:

@@ -341,19 +341,35 @@ def per_cp_hedge_table(per_cp: pd.DataFrame, ba: dict[str, Any], csas: pd.DataFr
 
 def swap_notional_to_offset_delta(ir_delta_rupees_per_bp: float, par_rate: float,
                                     maturity: float, discount_factors: np.ndarray,
-                                    freq: int = 2) -> float:
-    """Swap NOTIONAL needed so a 1 bp shift at `maturity` moves P&L by -delta (offset).
+                                    freq: int = 2) -> dict[str, float]:
+    """PAY-FIXED INR swap notional that offsets a CVA IR delta of `ir_delta_rupees_per_bp`.
 
-    The receive-fix leg of a pay-fixed swap has P&L sensitivity of ~ N * tau * sum P(0,t_i) per
-    1 bp of fixed rate, i.e. the annuity. To hedge a CVA delta of +D rupees per 1 bp, you need
-    a swap whose annuity * 1 bp = D, so N = D / (1e-4 * annuity_per_unit_notional).
+    Finance:
+      - A pay-fixed swap has PV sensitivity dPV/d(fixed_rate) = -N * tau * sum P(0, t_i) (the
+        annuity, N=1). When the par rate rises by 1 bp, the pay-fix swap gains ~ N*annuity*1bp.
+      - CVA IR delta at tenor T is dCVA/d(yield). A POSITIVE delta means CVA (a loss to the
+        bank) rises when rates rise. The hedge must therefore GAIN when rates rise, which is
+        a PAY-FIXED swap.
+      - Sizing: pay-fixed PnL for 1 bp = N * annuity * 1e-4. Setting this equal to the CVA
+        delta gives  N = delta / (1e-4 * annuity).
+
+    Sign convention: the returned `notional` is ALWAYS reported as a POSITIVE amount of
+    pay-fixed notional (so a reader reads 48 cr pay-fix straight off). If the input delta is
+    negative (rare for a pay-fix book), the function returns a negative notional, which reads
+    as receive-fixed.
+
+    Returns dict with notional (rupees), annuity_per_unit (rupees of annuity for N=1), and
+    direction ("pay-fixed" | "receive-fixed").
     """
     tau = 1.0 / freq
     n_pay = int(round(maturity * freq))
-    annuity_unit = tau * float(np.sum(discount_factors[:n_pay]))      # N=1 annuity
+    annuity_unit = tau * float(np.sum(discount_factors[:n_pay]))      # N = 1 annuity
     if annuity_unit <= 0:
-        return float("nan")
-    return float(ir_delta_rupees_per_bp / (1e-4 * annuity_unit))
+        return {"notional": float("nan"), "annuity_per_unit": 0.0, "direction": "n/a"}
+    notional = float(ir_delta_rupees_per_bp / (1e-4 * annuity_unit))
+    return {"notional": notional,
+            "annuity_per_unit": annuity_unit,
+            "direction": "pay-fixed" if notional >= 0 else "receive-fixed"}
 
 
 def hedge_views(per_cp: pd.DataFrame, ba: dict[str, Any], ir_delta: pd.DataFrame,
