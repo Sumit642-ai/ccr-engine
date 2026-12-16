@@ -91,10 +91,10 @@ with st.sidebar:
                         help="at_market: fixed rates = today's par rate + spread. legacy: original 7-7.3%.")
 
     st.subheader("Rate model")
-    rate_model = st.radio("Short-rate model", ["hull_white", "vasicek"], key="rate_model",
-                          help="hull_white: fitted exactly to today's INR zero curve. vasicek: simple "
-                               "mean-reverting rate with a historical long-run level (does not match "
-                               "the curve exactly).")
+    rate_model = st.radio("Short-rate model", ["hull_white", "vasicek"], index=0, key="rate_model",
+                          help="hull_white (default): fitted exactly to today's CCIL INR zero curve. "
+                               "vasicek: simple mean-reverting rate with a historical long-run level "
+                               "(does NOT match the curve; shown for comparison).")
 
     st.subheader("CSA")
     use_collateral = st.checkbox("Collateral on", value=True, key="use_collateral")
@@ -275,7 +275,7 @@ with st.expander("Assumptions & limitations"):
 # ---------------------------------------------------------------- footer
 st.divider()
 sources = DEFAULTS.get("data_sources", {})
-footer = [f"Params source: **{DEFAULTS['source']}**"]
+footer = [f"Params source: **{config.PARAM_SOURCE}** (data/calibrated_params.json + CCIL ZCYC curve)"]
 if DEFAULTS["source"] == "calibrated":
     footer.append(f"last rate: {DEFAULTS.get('last_rate_date', '?')}")
     footer.append(f"last FX: {DEFAULTS.get('last_fx_date', '?')}")

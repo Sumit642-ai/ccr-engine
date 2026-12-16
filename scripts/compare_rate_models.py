@@ -41,14 +41,14 @@ SEED = 42
 
 # ------------------------------------------------------------------- parameter summary
 def _params_for(model_name: str, curve) -> dict:
-    """Return the actual (r0, a, b, sigma, spot, sigma_fx, r_usd, rho) each model will run with.
+    """Return (r0, a, b, sigma, spot, sigma_fx, r_usd, rho) for each model from calibration + CCIL.
 
-    Same (a, sigma) for both (calibrated historical). Vasicek takes r0 from the curve's 3M zero so
-    the two models start from the same short rate; its b stays calibrated. Hull-White ignores r0
-    (uses f_M(0, 0) internally) but we report what we pass in for completeness.
+    One source: data/calibrated_params.json for the historical params (a, b, sigma, sigma_fx, rho,
+    spot) + the CCIL curve for r0 (3-month zero). Vasicek keeps its calibrated b; Hull-White gets
+    the whole CCIL curve. Both use the same (a, sigma).
     """
     r0_from_curve = float(curve.yield_at(0.25))
-    base = SimulationConfig()                        # pulls calibrated or placeholder defaults
+    base = SimulationConfig()                        # pulls calibrated when USE_CALIBRATED is True
     return {
         "r0":       r0_from_curve,
         "a":        base.a,
@@ -130,26 +130,51 @@ def _curve_banner(curve, data_dir: Path) -> None:
 
 def _parameters_banner(results: dict) -> None:
     """One table: parameters each model is using + where they came from."""
-    param_source = config.PARAM_SOURCE                               # "calibrated" or "placeholder"
+    print(f"Parameter source: {config.PARAM_SOURCE} (data/calibrated_params.json + CCIL ZCYC curve)")
     rows = {}
     for name, r in results.items():
         p = r["params"]
         rows[name] = {
-            "r0 (%)":        f"{p['r0']*100:.3f} (from CCIL curve 3M zero)",
-            "a":             f"{p['a']:.4f} ({param_source})",
-            "b (%)":         (f"{p['b']*100:.3f} ({param_source})" if name == "vasicek"
-                              else "n/a (curve-fitted)"),
-            "sigma":         f"{p['sigma']:.4f} ({param_source})",
-            "spot":          f"{p['spot']:.3f} ({param_source})",
-            "sigma_fx":      f"{p['sigma_fx']:.4f} ({param_source})",
+            "r0 (%)":        f"{p['r0']*100:.3f} (CCIL 3M zero)",
+            "a":             f"{p['a']:.4f} ({config.PARAM_SOURCE})",
+            "b (%)":         (f"{p['b']*100:.3f} ({config.PARAM_SOURCE})" if name == "vasicek"
+                              else "n/a (curve)"),
+            "sigma":         f"{p['sigma']:.4f} ({config.PARAM_SOURCE})",
+            "spot":          f"{p['spot']:.3f} ({config.PARAM_SOURCE})",
+            "sigma_fx":      f"{p['sigma_fx']:.4f} ({config.PARAM_SOURCE})",
             "r_usd":         f"{p['r_usd']:.4f} (placeholder, flat)",
-            "rho":           f"{p['rho']:+.4f} ({param_source})",
+            "rho":           f"{p['rho']:+.4f} ({config.PARAM_SOURCE})",
             "rate_model":    name,
         }
-    df = pd.DataFrame(rows)
-    print("Parameters per model (same calibrated a/sigma; Vasicek r0 = curve 3M zero):")
-    print(df.to_string())
+    print(pd.DataFrame(rows).to_string())
     print()
+
+
+def _par_rate_gap(results: dict, curve) -> pd.DataFrame:
+    """Show the 5y and 10y par swap rate under each model, and the curve-implied par rate.
+
+    CCIL-implied par = (1 - P_M(0, T_n)) / (tau * sum P_M(0, t_i)). Hull-White's par rate matches
+    this to machine precision by construction. Vasicek's gap is the mispricing a desk using Vasicek
+    would carry on a new swap.
+    """
+    rows = []
+    for T in (5.0, 10.0):
+        tau = 0.5
+        n = int(round(T / tau))
+        pay = tau * np.arange(1, n + 1)
+        dfs_mkt = curve.P(pay)
+        par_mkt = (1.0 - dfs_mkt[-1]) / (tau * dfs_mkt.sum())
+        row = {"Tenor (y)": f"{T:.0f}", "CCIL par (%)": par_mkt * 100}
+        for name, r in results.items():
+            p = r["params"]
+            cfg = SimulationConfig(r0=p["r0"], a=p["a"], b=p["b"], sigma=p["sigma"], spot=p["spot"],
+                                   sigma_fx=p["sigma_fx"], r_usd=p["r_usd"], rho=p["rho"],
+                                   rate_model=p["rate_model"], n_paths=1)
+            par = build_rate_model(cfg).par_rate(T) * 100
+            row[f"{name} par (%)"] = par
+            row[f"{name} gap (bp)"] = (par - par_mkt * 100) * 100
+        rows.append(row)
+    return pd.DataFrame(rows)
 
 
 def _trade_list_banner(results: dict) -> None:
@@ -183,6 +208,10 @@ def main() -> None:
 
     _parameters_banner(results)
     _trade_list_banner(results)
+
+    print("Par swap rates (5y, 10y) under each model vs the CCIL-implied par:")
+    print(_par_rate_gap(results, curve).round(4).to_string(index=False, float_format=lambda x: f"{x:.4f}"))
+    print()
 
     print("Per-swap reconciliation (at_market, PV = N * A * applied_spread, pay-fixed sign):")
     recon = _reconcile_swaps(results)
@@ -223,6 +252,7 @@ def main() -> None:
         "Peak PFE95 (cr)": r["metrics"]["peak_pfe95"][r["metrics"]["main_case"]] / CRORE,
         "EPE (cr)":        r["metrics"]["epe"][r["metrics"]["main_case"]] / CRORE,
         "CVA (cr)":        r["metrics"]["cva"][r["metrics"]["main_case"]] / CRORE,
+        "CS01 (Rs/bp)":    r["metrics"]["cs01"],
         "SA-CCR EAD (cr)": r["metrics"]["saccr_ead_margined"] / CRORE,
     } for name, r in results.items()})
 

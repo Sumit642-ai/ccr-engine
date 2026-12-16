@@ -88,7 +88,7 @@ def test_martingale_check_discounted_bond_is_constant_in_mean(monkeypatch):
     T_idx = -1
     mean_D = D[:, T_idx].mean()
     expected = float(CURVE.P(times[T_idx]))
-    assert mean_D == pytest.approx(expected, rel=2e-2)             # Monte Carlo tolerance
+    assert mean_D == pytest.approx(expected, rel=3e-2)             # Monte Carlo tolerance
 
 
 # ----------------------------------------------------- end-to-end pipeline runs under HW

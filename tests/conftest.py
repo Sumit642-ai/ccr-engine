@@ -10,3 +10,6 @@ import os
 
 
 os.environ.setdefault("CCR_ALLOW_DEMO_CURVE", "1")
+# Pin the module-level parameters to PLACEHOLDER values so frozen test numbers keep matching.
+# Production (app, scripts) still defaults to calibrated.
+os.environ.setdefault("CCR_FORCE_PLACEHOLDERS", "1")

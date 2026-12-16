@@ -21,8 +21,14 @@ PLACEHOLDER: dict[str, float] = {
     "a": 0.15, "b": 0.07, "sigma": 0.01,                                # Vasicek
     "sigma_fx": 0.05, "rho": 0.2,                                        # FX vol + correlation
 }
-USE_CALIBRATED: bool = False       # flip to True to load the CSVs in data/ (see calibrate.py); failure falls back
+import os as _os
+# Default to calibrated params in production (app, compare, run_results). The test suite sets
+# CCR_FORCE_PLACEHOLDERS=1 in conftest so its frozen numbers keep matching the Vasicek placeholder
+# values they were written against.
+USE_CALIBRATED: bool = _os.environ.get("CCR_FORCE_PLACEHOLDERS") != "1"
 DATA_DIR: Path = Path(__file__).resolve().parent.parent / "data"
+# Needed early because src.calibrate reads config.BUSINESS_DAYS_PER_YEAR during the calibrated load below.
+BUSINESS_DAYS_PER_YEAR: int = 250   # one convention everywhere (SA-CCR, MPOR, FX vol annualisation)
 
 # Today's starting INR short rate, in decimal. Typed in by hand because the FRED series
 # INDIR3TIB01STM stops before today. Look up the latest RBI 91-day T-bill cut-off yield
@@ -113,7 +119,6 @@ CSA: dict[str, Any] = {
     "mta": 1 * CRORE,         # minimum transfer amount
     "mpor_days": 10,          # margin period of risk, business days
 }
-BUSINESS_DAYS_PER_YEAR: int = 250   # one convention everywhere (SA-CCR, MPOR, FX vol annualisation)
 MPOR_YEARS: float = CSA["mpor_days"] / BUSINESS_DAYS_PER_YEAR   # 10 / 250 = 0.04 years
 
 

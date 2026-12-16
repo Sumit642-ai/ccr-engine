@@ -14,24 +14,34 @@ _(Add `docs/dashboard.png` after the first deploy: screenshot of the live app at
 
 ## Headline results
 
-At-market book, real-data calibration (r₀ = 5.61 %, b = 5.76 %, a = 0.35, σ = 1.25 %, spot = 92.42),
-10,000 paths, main case = netted + collateral:
+Hull-White 1-factor fitted to the **CCIL ZCYC** curve for 15-Dec-2026, at-market book, same
+calibrated (a = 0.35, σ = 1.25 %) as Vasicek, spot = 92.42, 10,000 paths, netted + collateral:
 
-| Metric | Value |
-|---|---|
-| Portfolio V today | **−0.40 cr** |
-| Peak EE | 1.67 cr |
-| Peak PFE 95 % | 5.88 cr |
-| EPE (horizon) | 0.96 cr |
-| Effective EPE (1 y) | 0.92 cr |
-| CVA | **0.163 cr** (= 16.3 lakh) |
-| CVA at β = +1 (WWR) | 0.344 cr |
-| CS01 | ₹ 5,600 / bp |
-| SA-CCR EAD | 8.09 cr |
-| 1.4 × Effective EPE | 1.29 cr |
+| Metric | Hull-White (default) | Vasicek (comparison) |
+|---|---|---|
+| Model 10y par | **7.246 %** (= CCIL) | 5.831 % (−141 bp vs CCIL) |
+| Portfolio V today | **−0.35 cr** | −0.39 cr |
+| Peak EE | **2.10 cr** | 1.63 cr |
+| Peak PFE 95 % | **6.10 cr** | 5.83 cr |
+| EPE (horizon) | **1.36 cr** | 0.91 cr |
+| CVA | **0.216 cr** (= 21.6 lakh) | 0.154 cr |
+| CVA at β = +1 (WWR) | 0.399 cr | 0.332 cr |
+| CS01 | ₹ 7,354 / bp | ₹ 5,288 / bp |
+| SA-CCR EAD | 8.13 cr | 8.10 cr |
+| 1.4 × Effective EPE | 1.48 cr | 1.28 cr |
 
-The legacy 7 % book scenario is also included: V today −12.07 cr, CVA near zero because exposure
+The legacy 7 % book scenario is also included: V today ≈ −12 cr, CVA near zero because exposure
 has flipped to the counterparty (would call for DVA; not implemented).
+
+### Why Hull-White
+
+Vasicek's calibrated `b` is 5.76 % — a historical long-run average of the Indian 3-month rate.
+But the current CCIL curve is upward-sloping: 3M at 5.82 %, 5y at 6.92 %, 10y at 7.19 %. Vasicek
+pulls the simulated short rate towards 5.76 %, so its model-implied par rates sit **~115 bp low
+at the 5y** and **~141 bp low at the 10y**. Hull-White matches the whole curve by construction,
+so new swaps written on today's curve are worth exactly `N · A · spread` at inception; Vasicek's
+new swaps are born mispriced. Exposure and CVA on the pay-fixed 10y (T3) rise by roughly 25-50 %
+under HW because the rising forward curve means larger expected floating payouts.
 
 ## Rate model
 

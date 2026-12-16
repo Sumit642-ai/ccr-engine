@@ -110,6 +110,7 @@ def _par_rate_table(cfg: SimulationConfig, at_market_trades: dict, legacy_trades
 
 def main(data_dir: Path | None = None) -> None:
     data_dir = data_dir or config.DATA_DIR
+    print(f"Params source: {config.PARAM_SOURCE} (data/calibrated_params.json + CCIL ZCYC curve)")
     calibrated = calibrate_all(r0_override=config.R0_OVERRIDE)
     placeholder = {**PLACEHOLDER}
     runs = [("Placeholder", placeholder, "legacy_7pct_book"),
