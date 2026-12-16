@@ -36,6 +36,24 @@ Overlapping windows
 No look-ahead
     Every calibration at date d uses only data with index <= d. We filter the series inside the
     rolling loop before passing it to the calibrator, and a dedicated test asserts this invariant.
+
+Known limitations
+    (a) Vasicek, not Hull-White. We backtest the Vasicek calibration (a, b, sigma) because the
+        historical CCIL ZCYC curve is not archived in this repo - we only have today's curve.
+        Hull-White shares a and sigma with Vasicek but adds a time-dependent drift theta(t) fitted
+        to today's curve. So this backtest validates the model's DISPERSION (volatility and
+        mean-reversion speed) but not the curve-driven MEAN under Hull-White. A proper HW backtest
+        would need daily/monthly archives of the CCIL ZCYC (G-sec yields at every tenor),
+        currently unavailable.
+    (b) FRED series is a monthly AVERAGE, not month-end. INDIR3TIB01STM reports the simple
+        average of daily 3-month interbank rates within each calendar month, labelled with that
+        month's first day. We align it to month-ends in the loop for convenience; the small
+        timing mismatch adds a few basis points of noise at the 1m horizon and essentially none
+        at 6m / 12m.
+    (c) FX drift under GBM is r_INR - r_USD (CIP). The real-world USD/INR has shown a persistent
+        INR-depreciation premium above CIP; PITs skew above 0.5 as a result.
+    (d) L2 portfolio uses a FLAT-rate Vasicek curve at the sampled short rate (no term-structure
+        factor). Curve-shape mis-specification gets folded into the model residual.
 """
 from __future__ import annotations
 
@@ -82,6 +100,23 @@ def traffic_light(kupiec_p: float) -> str:
     return "red"
 
 
+def verdict_phrase(light: str, n: int, min_power_n: int = 30) -> str:
+    """Translate traffic light + sample size into validator-style wording.
+
+    A green light on a short sample is NOT a pass; it is just "the null is not rejected" with
+    low power. On `n < min_power_n`, green becomes "not rejected (low power)". This matters
+    because a 10-observation Kupiec test cannot distinguish a correctly-sized band from one
+    twice as wide: absence of evidence is not evidence of absence.
+    """
+    if light == "green":
+        return "not rejected (low power)" if n < min_power_n else "not rejected"
+    if light == "amber":
+        return "flagged (amber)"
+    if light == "red":
+        return "rejected (red)"
+    return "n/a"
+
+
 def pit_uniformity(u: np.ndarray) -> tuple[float, float]:
     """Cramer-von Mises test that PITs are Uniform(0,1). Returns (statistic, p-value).
 
@@ -115,18 +150,48 @@ class FactorBacktest:
         """Boolean mask selecting non-overlapping samples: every horizon_months-th observation."""
         return np.arange(len(self.dates)) % self.horizon_months == 0
 
-    def summary(self, alpha: float = 0.05) -> dict[str, Any]:
-        """Breach rate, Kupiec p, CvM p, traffic light for both overlap and non-overlap samples."""
-        def stats_row(mask: np.ndarray) -> dict[str, float]:
+    def breach_rate_at(self, alpha: float, mask: np.ndarray | None = None) -> tuple[int, int]:
+        """(breaches, n) at upper-tail level alpha. Uses PIT > 1 - alpha, which is identical to
+        realised > F^{-1}(1 - alpha) because PIT = F(realised) is monotone. So one set of PITs
+        reproduces breach counts at ANY confidence level without re-running the simulation.
+        """
+        if mask is None:
+            mask = np.ones(len(self.dates), dtype=bool)
+        pit = self.pits[mask]
+        k = int(np.sum(pit > 1 - alpha))
+        return k, int(len(pit))
+
+    def summary(self, alpha: float = 0.05, alphas: tuple[float, ...] = (0.05, 0.025, 0.01)
+                ) -> dict[str, Any]:
+        """Breach rate, Kupiec p, CvM p, traffic light for both overlap and non-overlap samples.
+
+        `alpha` is the primary level (kept for backwards compatibility). `alphas` is the full set
+        of upper-tail levels to report; the default (5 %, 2.5 %, 1 %) covers the Basel ladder.
+        A correctly specified model has breach rates ~ alpha at every level. A fat-tailed data
+        generator typically pushes 1 % breaches UP and 5 % breaches DOWN under the same model
+        (sigma gets inflated, the low-alpha tail stays fatter than Normal) — the three-level
+        read makes that pattern visible.
+        """
+        def stats_row(mask: np.ndarray) -> dict[str, Any]:
             pit = self.pits[mask]
-            br = self.breaches[mask]
             n = int(len(pit))
-            k = int(br.sum())
             cvm_stat, cvm_p = pit_uniformity(pit)
-            k_p = kupiec_pof(k, n, alpha=alpha)
-            return {"n": n, "breaches": k, "breach_rate": k / n if n else float("nan"),
-                    "kupiec_p": k_p, "cvm_stat": cvm_stat, "cvm_p": cvm_p,
-                    "traffic_light": traffic_light(k_p)}
+            # Multi-level breach stats
+            by_alpha: dict[str, dict[str, float]] = {}
+            for a in alphas:
+                k, _n = self.breach_rate_at(a, mask)
+                p = kupiec_pof(k, _n, alpha=a)
+                by_alpha[f"{(1 - a):.3f}"] = {
+                    "alpha": a, "breaches": k, "breach_rate": k / _n if _n else float("nan"),
+                    "kupiec_p": p, "traffic_light": traffic_light(p),
+                    "verdict": verdict_phrase(traffic_light(p), _n),
+                }
+            # Primary alpha (first in alphas for backward compat; usually 5 %)
+            primary = by_alpha[f"{(1 - alpha):.3f}"]
+            return {"n": n, "breaches": primary["breaches"], "breach_rate": primary["breach_rate"],
+                    "kupiec_p": primary["kupiec_p"], "cvm_stat": cvm_stat, "cvm_p": cvm_p,
+                    "traffic_light": primary["traffic_light"],
+                    "verdict": primary["verdict"], "by_level": by_alpha}
         return {"name": self.name, "horizon_m": self.horizon_months,
                 "overlap":     stats_row(np.ones(len(self.dates), dtype=bool)),
                 "non_overlap": stats_row(self.non_overlap_mask())}
@@ -428,7 +493,29 @@ def summary_table(results: dict[str, FactorBacktest]) -> pd.DataFrame:
         rows.append({"factor_horizon": key, "factor": s["name"], "horizon_m": s["horizon_m"],
                      "n_non_overlap": no["n"], "breach_rate_non_overlap": no["breach_rate"],
                      "kupiec_p_non_overlap": no["kupiec_p"], "cvm_p_non_overlap": no["cvm_p"],
-                     "traffic_light": no["traffic_light"],
+                     "traffic_light": no["traffic_light"], "verdict": no["verdict"],
                      "n_overlap": ov["n"], "breach_rate_overlap": ov["breach_rate"],
                      "kupiec_p_overlap": ov["kupiec_p"]})
+    return pd.DataFrame(rows).set_index("factor_horizon")
+
+
+def multi_level_table(results: dict[str, FactorBacktest],
+                      alphas: tuple[float, ...] = (0.05, 0.025, 0.01)) -> pd.DataFrame:
+    """Wide table: one row per (factor, horizon) with breach rate and traffic light at every
+    alpha level (95 %, 97.5 %, 99 % are the Basel ladder). Non-overlap sample.
+    """
+    rows = []
+    for key, r in results.items():
+        full = r.summary(alphas=alphas)
+        s = full["non_overlap"]
+        row: dict[str, Any] = {"factor_horizon": key, "factor": full["name"],
+                                "horizon_m": full["horizon_m"], "n": s["n"]}
+        for a in alphas:
+            lvl = s["by_level"][f"{(1 - a):.3f}"]
+            tag = f"{(1 - a) * 100:.1f}%"
+            row[f"breach_{tag}"] = lvl["breach_rate"]
+            row[f"expected_{tag}"] = a
+            row[f"kupiec_p_{tag}"] = lvl["kupiec_p"]
+            row[f"light_{tag}"] = lvl["traffic_light"]
+        rows.append(row)
     return pd.DataFrame(rows).set_index("factor_horizon")

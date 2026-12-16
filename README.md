@@ -80,56 +80,87 @@ exposure. All counterparty names are invented.
 `src/backtest.py` runs a **rolling, no-look-ahead backtest** of the two risk-factor models
 (Vasicek rates, GBM USD/INR) across horizons 1 / 3 / 6 / 12 months. At every monthly test
 date the model is re-calibrated using only data up to that date; the closed-form conditional
-distribution is formed; the PIT of the realised value and whether the realised value breached
-the one-sided upper 95 % band are recorded. Metrics: **Kupiec POF** breach-rate test,
-**Cramér-von Mises** uniformity of PITs, and a three-zone **traffic light** on the Kupiec
-p-value.
+distribution is formed; the PIT of the realised value is recorded; and breaches are counted at
+the full **Basel ladder — 95 % / 97.5 % / 99 %**. Metrics: **Kupiec POF** breach test at each
+level, **Cramér-von Mises** uniformity of PITs, a three-zone **traffic light** on the Kupiec
+p-value. We always use the non-overlapping subsample for the primary p-value (every h-th test
+date — unbiased); overlap stats are shown alongside for context.
 
-Monthly tests with an h-month horizon overlap in (h − 1) months, so consecutive PITs are
-correlated. The traffic light uses the **non-overlapping** subsample (every h-th date) for an
-honest p-value; the overlapping stats are shown alongside for context.
+**Wording note.** On a short sample, a green light is *not rejected*, not *pass* — on n = 10
+observations the test cannot distinguish a correctly-sized band from one twice as wide. We
+tag such cells "not rejected (low power)" explicitly.
 
-Headline (2015-01 to 2026-10 rolling, non-overlap):
+**Level 1 (risk factors), 2015-01 → 2026-10 rolling, non-overlap:**
 
-| Factor | h (m) | n  | Breach rate | Kupiec p | CvM p | Light |
+| Factor | h | n | Breach 95 % | Breach 97.5 % | Breach 99 % | Lights (95/97.5/99) | Verdict |
+|---|---|---|---|---|---|---|---|
+| INR rate (Vasicek) | 1m | 141 | 1.4 % | 0.7 % | 0.7 % | 🟡 / 🟢 / 🟢 | flagged (95 %) |
+| INR rate (Vasicek) | 3m |  47 | 2.1 % | 0.0 % | 0.0 % | 🟢 / 🟢 / 🟢 | not rejected |
+| INR rate (Vasicek) | 6m |  23 | 4.3 % | 0.0 % | 0.0 % | 🟢 / 🟢 / 🟢 | not rejected (low power) |
+| INR rate (Vasicek) | 12m | 11 | 9.1 % | 9.1 % | 0.0 % | 🟢 / 🟢 / 🟢 | not rejected (low power) |
+| USD/INR (GBM) | 1m | 121 | 3.3 % | 3.3 % | 1.7 % | 🟢 / 🟢 / 🟢 | not rejected |
+| USD/INR (GBM) | 3m |  40 | 7.5 % | 2.5 % | 0.0 % | 🟢 / 🟢 / 🟢 | not rejected |
+| USD/INR (GBM) | 6m |  20 | 5.0 % | 0.0 % | 0.0 % | 🟢 / 🟢 / 🟢 | not rejected (low power) |
+| USD/INR (GBM) | 12m | 10 | 0.0 % | 0.0 % | 0.0 % | 🟢 / 🟢 / 🟢 | not rejected (low power) |
+
+**Level 2 (ABC Steel static portfolio, flat-r Vasicek, n_sims = 400), 2016-01 →:**
+
+| h | n | Breach 95 % | Breach 97.5 % | Breach 99 % | Kupiec p (99 %) | Verdict |
 |---|---|---|---|---|---|---|
-| INR rate (Vasicek) | 1 | 141 | 1.4 % | 0.022 | 0.000 | 🟡 amber |
-| INR rate (Vasicek) | 3 |  47 | 2.1 % | 0.310 | 0.011 | 🟢 green |
-| INR rate (Vasicek) | 6 |  23 | 4.3 % | 0.883 | 0.051 | 🟢 green |
-| INR rate (Vasicek) | 12 | 11 | 9.1 % | 0.574 | 0.059 | 🟢 green |
-| USD/INR (GBM) | 1 | 121 | 3.3 % | 0.363 | 0.015 | 🟢 green |
-| USD/INR (GBM) | 3 |  40 | 7.5 % | 0.498 | 0.241 | 🟢 green |
-| USD/INR (GBM) | 6 |  20 | 5.0 % | 1.000 | 0.221 | 🟢 green |
-| USD/INR (GBM) | 12 | 10 | 0.0 % | 0.311 | 0.167 | 🟢 green |
+| 3m  | 43 | 7.0 % | 4.7 % | 4.7 % | 0.080 | flagged at 99 % (amber) |
+| 6m  | 21 | 4.8 % | 4.8 % | 0.0 % | 0.52  | not rejected (low power) |
+| 12m | 10 | 10.0 % | 10.0 % | 0.0 % | 0.65  | not rejected (low power) |
+
+**On simulated Student-t(5) data** (same variance, fatter tails) the backtest tilts the ladder
+exactly as the theory predicts: 95 % breaches **fall** (OLS inflates sigma, band gets too wide
+on average) while 99 % breaches **rise** above 1 % (tails are still thin relative to t5). The
+test `test_fat_tails_tilt_the_basel_ladder` asserts this tilt.
 
 **What this says — in plain English.**
 
-- **Rate 1m amber.** Only 1.4 % breaches against an expected 5 %, so the band is TOO WIDE at
-  short horizons, and the CvM test strongly rejects (p ≈ 0): the PITs pile up in the middle.
-  The cause is well known: OLS absorbs rare large moves (demonetisation Nov 2016, the COVID
-  shock Mar 2020) into a single `sigma` estimate, so the forecast band is wide in quiet months
-  and still narrow in loud ones. A validator would recommend a **GARCH** vol or a
-  **jump-diffusion** short rate.
-- **Rate 3m shows the same pattern more weakly.** Kupiec passes but CvM flags.
-- **Rate 6m and 12m pass**, but n = 23 / 11 non-overlap obs — the confidence band is wide, so
-  "pass" here means "nothing obvious was caught", not "the model is correct". A validator would
-  ask for pre-2011 rate data to raise the test's power.
-- **USD/INR 1-3m: green on Kupiec, weaker on CvM.** The GBM drift `r_INR − r_USD` is close to
-  the realised USD/INR drift on average; residual non-uniformity suggests the real-world drift
-  is a touch higher than CIP for this sample (INR depreciation).
-- **FX 12m shows 0 breaches / 10 obs** — low power; the model is not disproved, but with n = 10
-  the test cannot distinguish a correctly-sized band from one twice as wide.
+- **Rate 1m amber at 95 %, green at 97.5 % and 99 %.** Only 1.4 % breaches at 95 % against an
+  expected 5 %, and the CvM test strongly rejects uniformity (p ≈ 0): PITs pile up in the
+  middle. OLS absorbs rare large moves (demonetisation Nov 2016, COVID Mar 2020) into a single
+  `sigma`, so the forecast band is too wide in quiet months and still narrow in loud ones. A
+  validator would recommend a **GARCH** vol or a **jump-diffusion** short rate.
+- **Rate 3m shows the same pattern more weakly.** Breaches below expected at every level.
+- **Rate 6m / 12m "not rejected (low power)".** With n = 23 / 11 non-overlap observations, a
+  wide range of models survives this test. A validator would ask for pre-2011 rate data.
+- **USD/INR 1m-3m not rejected across the ladder.** Realised breach rates sit between 1.7 %
+  and 7.5 %, close to each level's expected value. CvM is a touch weak at 1m, suggesting a
+  small positive bias in realised vs CIP-implied drift (persistent INR depreciation), not a
+  variance misfit.
+- **FX 6m / 12m low power.** Not disproved; not confirmed.
+- **L2 portfolio amber at 99 % / 3m.** Two breach-levels of realised portfolio PnL over
+  rolling 3-month windows sit at ~5 % against an expected 1 %, which the Kupiec test catches
+  at p = 0.08. The source is the thin tail of the short-rate forecast at 3m carrying through
+  the 10y pay-fixed swap (T3) into portfolio value. At 6m and 12m the sample is too small to
+  conclude.
 
-**What the model passes, where it fails, who it hurts.** The engine is used for EE/PFE/CVA at
-exposure horizons of ~1 y; those forecasts live or die on the 6-12m tail of the factor models,
-not the 1m. The backtest is reassuring there. The 1m amber light is a **model-validation
-finding**, not a trading-day failure of the engine itself — it would matter for a short-horizon
-one-day VaR but has little impact on the credit-exposure numbers this project produces.
+**What the model passes, where it fails, who it hurts.** The engine is used for EE / PFE / CVA
+at exposure horizons of ~1 y; those forecasts live or die on the 6-12m tail of the factor
+models, not the 1m. The backtest is reassuring there (within the limits of the short sample).
+The 1m amber light is a **model-validation finding**, not a trading-day failure of the engine
+itself — it would matter for a short-horizon one-day VaR but has little impact on the credit
+exposure numbers this project produces.
 
-A **Level 2 portfolio backtest** (static ABC Steel book revalued at d and d+h under a flat-r
-Vasicek curve) is implemented in `rolling_portfolio_backtest` but is off by default because the
-flat-curve approximation folds term-structure error into the model residual. It is a useful
-smoke test; it is not a substitute for a multi-factor curve backtest.
+**Known limitations (validator checklist).**
+
+- **Vasicek, not Hull-White, is what gets backtested.** The engine runs Hull-White in
+  production; Hull-White shares a and sigma with Vasicek but fits theta(t) to today's CCIL
+  curve. This backtest validates the model's **DISPERSION** (a, sigma) but not the
+  **curve-driven MEAN** under HW, because we do not have historical CCIL zero curves archived
+  in this repo. A full HW backtest needs daily or monthly snapshots of the CCIL ZCYC (G-sec
+  yields at every tenor).
+- **FRED series is a monthly AVERAGE, not month-end.** `INDIR3TIB01STM` publishes the simple
+  average of daily 3-month interbank rates within each calendar month, labelled with that
+  month's first day. We align it to month-ends in the loop for convenience; the small timing
+  mismatch adds a few basis points of noise at the 1m horizon and essentially none at 6m / 12m.
+- **FX drift under GBM is `r_INR − r_USD` (CIP).** The realised USD/INR has a modest
+  INR-depreciation premium above CIP; PITs skew above 0.5.
+- **L2 portfolio uses a flat-rate Vasicek curve** at the sampled short rate. Term-structure
+  mis-specification folds into the model residual, so the L2 test under-states curve-shape
+  errors (none of which this project's 1-factor model could catch anyway).
 
 ### Why Hull-White
 

@@ -20,7 +20,7 @@ import streamlit as st
 from src import config
 from src.book import BOOK_DIR, csa_for, load_book, trades_dict_for
 from src.config import CRORE, MPOR_YEARS, PLACEHOLDER, SimulationConfig
-from src.backtest import run_backtests, summary_table
+from src.backtest import multi_level_table, run_backtests, summary_table
 from src.calibrate import find_csv, load_tbill, load_usdinr
 from src.engine import WWR_GRID, _patched_trades, compute_metrics, run_simulation, run_simulation_for_trades
 from src.incremental import (allocate_cva_marginal, cva_charge_bp, incremental_cva, standalone_cva)
@@ -203,7 +203,8 @@ params = {k: DEFAULTS.get(k, PLACEHOLDER[k]) for k in ("r0", "a", "b", "sigma", 
 # PAGE: Model validation  (rolling-window backtest of the risk factors)
 # =========================================================================================
 @st.cache_resource(show_spinner="Running rolling backtest ...")
-def _cached_backtest(start_iso: str, horizons: tuple[int, ...]) -> dict:
+def _cached_backtest(start_iso: str, horizons: tuple[int, ...], include_portfolio: bool = False
+                      ) -> dict:
     """One rolling backtest across every horizon, cached across sessions."""
     try:
         rate = load_tbill(find_csv("tbill"))
@@ -211,8 +212,9 @@ def _cached_backtest(start_iso: str, horizons: tuple[int, ...]) -> dict:
     except FileNotFoundError:
         return None
     res = run_backtests(rate, fx_daily, horizons=horizons, start=start_iso,
-                        include_portfolio=False)
-    return {"results": res, "summary": summary_table(res)}
+                        include_portfolio=include_portfolio, n_sims=400)
+    return {"results": res, "summary": summary_table(res),
+            "multi_level": multi_level_table(res)}
 
 
 if page == "Model validation":
@@ -222,30 +224,57 @@ if page == "Model validation":
                 "(no look-ahead), the Vasicek / GBM conditional distribution is formed at horizons "
                 "of 1 / 3 / 6 / 12 months, and the PIT of the realised value is recorded.")
 
-    backtest = _cached_backtest("2015-01-01", (1, 3, 6, 12))
+    run_l2 = st.sidebar.checkbox("Also run L2 (ABC Steel portfolio) backtest", value=False,
+                                  key="bt_run_l2",
+                                  help="~1-2 minutes extra; shows how the risk-factor misfits propagate "
+                                       "into realised swap PnL. Flat-r Vasicek curve approximation.")
+    backtest = _cached_backtest("2015-01-01", (1, 3, 6, 12), include_portfolio=bool(run_l2))
     if backtest is None:
         st.error("Market-data CSVs not found under `data/`. Run `python scripts/download_data.py`.")
         st.stop()
 
     summary = backtest["summary"]
     results = backtest["results"]
+    multi = backtest["multi_level"]
 
-    st.subheader("Breach-rate table (non-overlap sample — unbiased p-values)")
-    st.caption("Expected breach rate under a correctly specified model: 5 % at the one-sided upper "
-               "95 % PFE. Traffic light = Kupiec POF p-value: green >= 0.10, amber 0.01-0.10, red < 0.01.")
-    disp = summary[["factor", "horizon_m", "n_non_overlap", "breach_rate_non_overlap",
-                    "kupiec_p_non_overlap", "cvm_p_non_overlap", "traffic_light"]].copy()
-    disp.columns = ["Factor", "Horizon (m)", "n", "Breach rate", "Kupiec p", "CvM p", "Light"]
     emoji = {"green": "🟢 green", "amber": "🟡 amber", "red": "🔴 red", "n/a": "—"}
+
+    st.subheader("Primary breach-rate table (95 % PFE, non-overlap sample)")
+    st.caption("Expected breach rate under a correct model: 5 %. Traffic light = Kupiec POF p-value "
+               "(green >= 0.10, amber 0.01-0.10, red < 0.01). Verdict adds low-power tagging for n < 30 "
+               "— at small n a green light means 'not rejected', not 'pass'.")
+    disp = summary[["factor", "horizon_m", "n_non_overlap", "breach_rate_non_overlap",
+                    "kupiec_p_non_overlap", "cvm_p_non_overlap", "traffic_light", "verdict"]].copy()
+    disp.columns = ["Factor", "Horizon (m)", "n", "Breach rate", "Kupiec p", "CvM p", "Light", "Verdict"]
     disp["Light"] = disp["Light"].map(emoji)
     disp["Breach rate"] = disp["Breach rate"].map("{:.1%}".format)
     disp["Kupiec p"] = disp["Kupiec p"].map("{:.3f}".format)
     disp["CvM p"] = disp["CvM p"].map("{:.3f}".format)
     st.dataframe(disp, use_container_width=True)
 
+    st.subheader("Basel ladder: breaches at 95 % / 97.5 % / 99 %")
+    st.caption("Fat-tailed data typically TILTS this ladder: 95 % breaches fall below expected "
+               "while 99 % breaches rise above expected. A correctly specified model has all three "
+               "near their expected values (5 % / 2.5 % / 1 %).")
+    mdisp = multi.copy()
+    for a_tag, exp in [("95.0%", 0.05), ("97.5%", 0.025), ("99.0%", 0.01)]:
+        mdisp[f"breach_{a_tag}"] = mdisp[f"breach_{a_tag}"].map("{:.2%}".format)
+        mdisp[f"light_{a_tag}"] = mdisp[f"light_{a_tag}"].map(emoji)
+    show_cols = ["factor", "horizon_m", "n",
+                 "breach_95.0%", "light_95.0%",
+                 "breach_97.5%", "light_97.5%",
+                 "breach_99.0%", "light_99.0%"]
+    mdisp = mdisp[show_cols]
+    mdisp.columns = ["Factor", "Horizon (m)", "n",
+                     "Br 95 %", "95 % light", "Br 97.5 %", "97.5 % light",
+                     "Br 99 %", "99 % light"]
+    st.dataframe(mdisp, use_container_width=True)
+
     st.subheader("PIT histograms (should look flat under a correct model)")
-    pit_cols = st.columns(len(results))
-    for col, (key, r) in zip(pit_cols, results.items()):
+    l1_keys = [k for k in results if k.startswith(("rate_", "fx_"))]
+    pit_cols = st.columns(len(l1_keys))
+    for col, key in zip(pit_cols, l1_keys):
+        r = results[key]
         fig = go.Figure(go.Histogram(x=r.pits, xbins=dict(start=0, end=1, size=0.1),
                                       marker_color="#2E86DE"))
         fig.add_hline(y=len(r.pits) / 10, line_dash="dash", line_color="#95A5A6",
@@ -254,9 +283,34 @@ if page == "Model validation":
                           margin=dict(l=30, r=10, t=30, b=30), showlegend=False)
         col.plotly_chart(fig, use_container_width=True)
 
+    # Level 2 portfolio section (only if the run included it)
+    l2_keys = [k for k in results if k.startswith("portfolio_")]
+    if l2_keys:
+        st.subheader("Level 2: ABC Steel static portfolio (flat-r Vasicek)")
+        st.caption("Static copy of ABC Steel's 5 trades revalued at d and d+h. The simulated "
+                   "distribution at d+h comes from MC-sampling terminal (r, S) from the calibrated "
+                   "joint Vasicek + GBM model and pricing the portfolio on each sample under a "
+                   "FLAT-rate Vasicek curve at that sample's r. The flat-curve approximation folds "
+                   "term-structure error into the model residual — stated limitation.")
+        l2_multi = multi.loc[l2_keys].copy()
+        for a_tag in ("95.0%", "97.5%", "99.0%"):
+            l2_multi[f"breach_{a_tag}"] = l2_multi[f"breach_{a_tag}"].map("{:.2%}".format)
+            l2_multi[f"light_{a_tag}"] = l2_multi[f"light_{a_tag}"].map(emoji)
+        l2_show = ["horizon_m", "n", "breach_95.0%", "light_95.0%",
+                    "breach_97.5%", "light_97.5%", "breach_99.0%", "light_99.0%"]
+        st.dataframe(l2_multi[l2_show].rename(columns={
+            "horizon_m": "Horizon (m)", "n": "n",
+            "breach_95.0%": "Br 95 %", "light_95.0%": "95 % light",
+            "breach_97.5%": "Br 97.5 %", "light_97.5%": "97.5 % light",
+            "breach_99.0%": "Br 99 %", "light_99.0%": "99 % light"}),
+                     use_container_width=True)
+
     st.subheader("Realised vs PFE95 forecast band")
-    tab_r, tab_fx = st.tabs(["INR short rate", "USD/INR"])
-    for tab, factor_prefix, y_unit in [(tab_r, "rate", "%"), (tab_fx, "fx", "INR/USD")]:
+    factor_tabs = [("INR short rate", "rate", "%"), ("USD/INR", "fx", "INR/USD")]
+    if l2_keys:
+        factor_tabs.append(("ABC Steel portfolio (L2)", "portfolio", "rupees"))
+    tabs = st.tabs([t[0] for t in factor_tabs])
+    for tab, (_title, factor_prefix, y_unit) in zip(tabs, factor_tabs):
         with tab:
             horizon_pick = st.selectbox(f"Horizon ({factor_prefix})", [1, 3, 6, 12],
                                          index=2, key=f"bt_horizon_{factor_prefix}")
@@ -318,18 +372,34 @@ if page == "Model validation":
 
     with st.expander("Validator-style read of these numbers"):
         st.markdown("""
-- The **1-month rate** horizon amber-lights because fitted sigma includes historical outliers
-  (demonetisation, COVID), so the forecast band is too wide for the quiet months and too narrow
-  for the loud ones. A validator would recommend either (a) a GARCH vol or (b) a jump-diffusion
-  short-rate model.
-- The **FX 1m and 3m** horizons tend to pass at Kupiec but fail CvM: the GBM model misses the
-  modest positive drift in USD/INR, so PIT mass piles up above 0.5.
-- At **6m and 12m** on both factors the model is generally fine on these data. The sample is
-  small (~10-23 non-overlap obs), so wide confidence bands hide real mis-specification; a validator
-  would ask for a longer history (pre-2011) to tighten these.
-- **Limitation (L2 portfolio).** The portfolio backtest (optional, off by default) approximates
-  the INR curve at `d+h` as flat at that date's short rate, which bundles curve-shape error into
-  the risk-factor model's residual. A full test needs a multi-factor curve under HJM/LMM.
+- **Rate 1m amber at 95 %, green at 97.5 / 99 %.** Fitted sigma includes demonetisation
+  (Nov 2016) and COVID (Mar 2020) outliers, so the 95 % band is too wide on average. CvM
+  strongly rejects uniformity. Recommend **GARCH** vol or a **jump-diffusion** short rate.
+- **FX 1-3m: not rejected across the ladder.** Realised breach rates cluster around each
+  level's expected value. CvM is a touch weak at 1m, consistent with a small positive drift
+  bias (realised USD/INR depreciates faster than CIP implies).
+- **6m / 12m horizons: "not rejected (low power)".** n = 10-23 on the non-overlap sample;
+  a validator would ask for pre-2011 data to raise the test's power.
+- **On simulated Student-t(5) data** the backtest tilts the Basel ladder as theory predicts:
+  95 % breaches drop below 5 %, 99 % breaches rise above 1 %. See the test
+  `test_fat_tails_tilt_the_basel_ladder`.
+        """.strip())
+
+    with st.expander("Known limitations"):
+        st.markdown("""
+- **Vasicek, not Hull-White, is what gets backtested.** HW shares (a, sigma) with Vasicek
+  but adds a time-dependent drift theta(t) fitted to today's CCIL curve. This backtest validates
+  the model's DISPERSION; the curve-driven MEAN under HW is not covered (no historical CCIL
+  zero curves archived in this repo).
+- **FRED series is a monthly AVERAGE, not month-end.** `INDIR3TIB01STM` publishes the simple
+  average of daily 3-month interbank rates within each month. We align to month-ends in the
+  loop for convenience; the timing mismatch adds a few bp of noise at 1m, essentially none at
+  6m / 12m.
+- **FX drift under GBM is `r_INR - r_USD` (CIP).** Realised USD/INR has a modest INR-depreciation
+  premium above CIP; PITs skew above 0.5.
+- **L2 portfolio uses a flat-rate Vasicek curve** at the sampled short rate. Term-structure
+  mis-specification folds into the model residual, so the L2 test under-states curve-shape errors.
+  A proper test needs a multi-factor curve under HJM/LMM.
         """.strip())
     st.stop()
 

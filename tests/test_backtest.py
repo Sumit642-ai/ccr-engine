@@ -19,7 +19,7 @@ import pytest
 from scipy import stats
 
 from src.backtest import (FactorBacktest, _month_end_at_horizon, kupiec_pof, pit_uniformity,
-                          rolling_rate_backtest, traffic_light)
+                          rolling_rate_backtest, traffic_light, verdict_phrase)
 
 
 # -------------------------------------------------------------- helpers to synthesise data
@@ -151,6 +151,64 @@ def test_calibration_at_date_d_uses_no_data_after_d(monkeypatch):
     # Each training window's max date must equal the corresponding test date.
     for d_test, (_, train_max) in zip(res.dates, seen):
         assert train_max == d_test, f"look-ahead: trained to {train_max}, test date {d_test}"
+
+
+# -------------------------------------------------------------- 4b. multi-level breaches (Basel ladder)
+def test_fat_tails_tilt_the_basel_ladder():
+    """Under Student-t(5) shocks the OLS-fitted sigma over-estimates volatility, so the CENTRE of
+    the forecast distribution is correct but its TAILS are too thin. The breach pattern across
+    confidence levels (95 % / 97.5 % / 99 %) should therefore TILT: fewer 5 % breaches than
+    expected and MORE 1 % breaches than expected. We assert both directions and that the ladder
+    is strictly tilted relative to the expected one.
+    """
+    a, b, sigma, r0 = 0.5, 0.07, 0.01, 0.07
+    rate = _simulate_vasicek_series(n_months=35 * 12, a=a, b=b, sigma=sigma, r0=r0,
+                                     seed=23, shock="t5")
+    res = rolling_rate_backtest(rate, horizon_months=1,
+                                 start=rate.index[60], min_calib_obs=60)
+    s = res.summary(alphas=(0.05, 0.025, 0.01))["non_overlap"]
+    br95 = s["by_level"]["0.950"]["breach_rate"]
+    br99 = s["by_level"]["0.990"]["breach_rate"]
+    assert br95 < 0.05, f"95 % breach rate did not FALL under fat tails: {br95:.4f}"
+    assert br99 > 0.01, f"99 % breach rate did not RISE under fat tails: {br99:.4f}"
+    # The Basel ladder is tilted when the ratio to expected grows at the thinner tail.
+    assert br99 / 0.01 > br95 / 0.05, (
+        f"ladder not tilted: 95 % ratio {br95/0.05:.2f} vs 99 % ratio {br99/0.01:.2f}")
+
+
+def test_null_data_passes_at_every_basel_level():
+    """Under the null (data from the model) every Basel level should look fine."""
+    rate = _simulate_vasicek_series(n_months=30 * 12, a=0.5, b=0.07, sigma=0.01, r0=0.07,
+                                     seed=7, shock="normal")
+    res = rolling_rate_backtest(rate, horizon_months=1,
+                                 start=rate.index[60], min_calib_obs=60)
+    s = res.summary(alphas=(0.05, 0.025, 0.01))["non_overlap"]
+    for lvl in ("0.950", "0.975", "0.990"):
+        p = s["by_level"][lvl]["kupiec_p"]
+        assert p > 0.05, f"level {lvl}: Kupiec rejected null-model data, p={p:.3f}"
+
+
+# -------------------------------------------------------------- 4c. breach_rate_at from PITs
+def test_breach_rate_at_matches_direct_count():
+    """A hand-made FactorBacktest: PITs > 1-alpha count = breach_rate_at(alpha)."""
+    pits = np.array([0.1, 0.5, 0.96, 0.99, 0.991, 0.5])
+    dates = pd.date_range("2016-01-31", periods=len(pits), freq="ME")
+    r = FactorBacktest(name="x", horizon_months=1, dates=dates,
+                       realised=np.zeros(len(pits)), forecast_mean=np.zeros(len(pits)),
+                       forecast_lo=np.zeros(len(pits)), forecast_hi=np.ones(len(pits)),
+                       pits=pits, breaches=pits > 0.95)
+    assert r.breach_rate_at(0.05) == (3, 6)                # PIT > 0.95: 0.96, 0.99, 0.991
+    assert r.breach_rate_at(0.025) == (2, 6)               # PIT > 0.975: 0.99, 0.991
+    assert r.breach_rate_at(0.01) == (1, 6)                # PIT > 0.99: 0.991
+
+
+# -------------------------------------------------------------- 4d. verdict phrase
+def test_verdict_phrase_marks_low_power_green():
+    assert verdict_phrase("green", n=100) == "not rejected"
+    assert verdict_phrase("green", n=10) == "not rejected (low power)"
+    assert verdict_phrase("amber", n=100) == "flagged (amber)"
+    assert verdict_phrase("red", n=100) == "rejected (red)"
+    assert verdict_phrase("n/a", n=100) == "n/a"
 
 
 # -------------------------------------------------------------- 5. non-overlap mask is non-trivial
