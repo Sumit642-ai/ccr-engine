@@ -16,6 +16,10 @@ import math
 import numpy as np
 import pandas as pd
 import pytest
+
+# Rolling backtests + L2 portfolio checks run 15+ years of monthly windows per test; mark the
+# whole module as slow so CI's fast lane can skip it (RUN_SLOW=1 or `pytest -m slow` to include).
+pytestmark = pytest.mark.slow
 from scipy import stats
 
 from src.backtest import (FactorBacktest, _month_end_at_horizon, kupiec_pof, pit_uniformity,

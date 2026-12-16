@@ -1,16 +1,41 @@
 # CCR engine
 
-A Counterparty Credit Risk engine for a BBB-rated Indian corporate (ABC). Simulates INR rates
-(Hull-White 1-factor, fitted exactly to today's INR zero curve; Vasicek available for comparison)
-and USD/INR (correlated GBM), revalues a swap + FX forward book on every path, and produces
-exposure profiles (EE, PFE95, EPE, Effective EPE), CVA with wrong-way risk, and Basel SA-CCR EAD
-(CRE52). Shipped as a Streamlit dashboard.
+[![tests](https://github.com/Sumit642-ai/ccr-engine/actions/workflows/tests.yml/badge.svg)](https://github.com/Sumit642-ai/ccr-engine/actions/workflows/tests.yml)
 
-**Live app:** _coming soon_ — replace with the `share.streamlit.io` URL after the first deploy.
+A Counterparty Credit Risk engine for a BBB-rated Indian corporate (ABC Steel) and a 20-CP
+synthetic bank book. Simulates INR rates (Hull-White 1-factor, fitted exactly to today's
+CCIL ZCYC; Vasicek retained for comparison) and USD/INR (correlated GBM), revalues a swap
++ FX forward book on every path, and produces exposure profiles (EE, PFE95, EPE, Effective
+EPE), CVA (independent, β-dial WWR, **CIR++ stochastic-intensity WWR** since Upgrade 6),
+Basel SA-CCR EAD (CRE52), and BA-CVA / SA-CVA capital (MAR50). Shipped as a Streamlit
+dashboard.
 
-![Dashboard screenshot](docs/dashboard.png)
-
-_(Add `docs/dashboard.png` after the first deploy: screenshot of the live app at its default view.)_
+- **Live app:** _coming soon_ (replace with the Streamlit Community Cloud URL after deploy).
+- **Model document:** [`docs/model_document.pdf`](docs/model_document.pdf) (also as
+  [Markdown](docs/model_document.md)) — 12-page methodology, testing, limitations, and
+  Basel references.
+- **Architecture:**
+  ```mermaid
+  flowchart LR
+      D[data/\nCCIL, FRED, Yahoo] --> C[src/calibrate.py]
+      C --> P[config / SimulationConfig]
+      P --> S[simulate_all\nVasicek / HW + GBM]
+      S --> R[revalue_portfolio\nswap + FX fwd]
+      R --> E[exposure.py\nnetting + CSA + MPOR]
+      E --> V1[cva.py\nindependent + β-dial WWR]
+      E --> V2[credit_model.py\nCIR++ WWR]
+      E --> X[saccr.py\nCRE52]
+      V1 --> K[cva_capital.py\nBA-CVA / SA-CVA]
+      X --> K
+      E --> B[portfolio.py\n20-CP engine]
+      B --> A[app.py\nStreamlit]
+      V1 --> A
+      V2 --> A
+      X --> A
+      K --> A
+  ```
+- **Screenshots** (fill after deploy): place PNGs under `docs/` — `overview.png`,
+  `single_cp.png`, `bank_book.png`, `cva_capital.png`.
 
 ## Headline results
 

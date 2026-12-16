@@ -9,3 +9,4 @@ ipykernel==6.29.5
 matplotlib==3.9.2      # notebooks/
 nbconvert==7.16.4      # headless notebook execution
 nbformat==5.10.4
+markdown-pdf==1.15       # scripts/build_model_doc_pdf.py

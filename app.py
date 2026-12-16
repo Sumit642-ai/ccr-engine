@@ -129,9 +129,10 @@ with st.sidebar:
     st.caption(f"Defaults: **{DEFAULTS['source']}**"
                + (f" ({DEFAULTS.get('calibration_date', '?')})" if DEFAULTS["source"] == "calibrated" else ""))
 
-    page = st.radio("Page", ["Single counterparty", "Bank book", "Pre-deal pricing",
+    page = st.radio("Page", ["Overview", "Single counterparty", "Bank book", "Pre-deal pricing",
                               "Model validation", "CVA risk & capital"], key="page",
-                    help="Single CP: drill into one counterparty's exposure and CVA. "
+                    help="Overview: landing page with headline numbers and links to each view. "
+                         "Single CP: drill into one counterparty's exposure and CVA. "
                          "Bank book: 20 CPs / ~300 trades in aggregate (SYNTHETIC book). "
                          "Pre-deal pricing: incremental CVA for a hypothetical new trade. "
                          "Model validation: rolling-window backtest of the risk factors. "
@@ -209,6 +210,63 @@ with st.sidebar:
 
 # ---------------------------------------------------------------- compute
 params = {k: DEFAULTS.get(k, PLACEHOLDER[k]) for k in ("r0", "a", "b", "sigma", "spot", "sigma_fx", "rho")}
+
+
+# =========================================================================================
+# PAGE: Overview  (landing page - what this is, 4 headline numbers, links to each page)
+# =========================================================================================
+if page == "Overview":
+    st.title("CCR Engine")
+    st.markdown(
+        "**Monte-Carlo counterparty credit risk, CVA, and Basel capital for an INR swap + FX book.** "
+        "20 counterparties, ~300 trades, 3,000-10,000 paths. Hull-White rates + GBM FX, CIR++ "
+        "stochastic-intensity wrong-way risk, SA-CCR (CRE52), BA-CVA and SA-CVA (MAR50)."
+    )
+    st.caption(f"Params source: **{config.PARAM_SOURCE}** · "
+               f"Data as of: **{DEFAULTS.get('calibration_date', '?')}** · "
+               f"Last rate obs: {DEFAULTS.get('last_rate_date', '?')} · "
+               f"Last FX obs: {DEFAULTS.get('last_fx_date', '?')}")
+
+    with st.spinner("Loading headline numbers from the bank-book run ..."):
+        headline_bank = cached_bank_book(int(n_paths), int(seed), rate_model, 0.0)
+
+    if headline_bank is not None:
+        tot = headline_bank["totals"]
+        per_cp = headline_bank["per_cp"]
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Counterparties", f"{len(per_cp)}")
+        k2.metric("Total CVA", f"{tot['cva_cr']:.2f} cr")
+        k3.metric("Portfolio V today", f"{tot['v_today_cr']:.2f} cr")
+        k4.metric("SA-CCR EAD (sum)", f"{tot['saccr_ead_cr']:.1f} cr")
+        st.caption(f"model: **{rate_model}** · paths: {int(n_paths):,} · "
+                   f"runtime: {headline_bank['sim_meta']['runtime_s']:.1f}s · "
+                   f"peak RAM: {headline_bank['sim_meta']['peak_ram_mb']:.0f} MB")
+    else:
+        st.info("The synthetic book is not loaded; run `python -m scripts.generate_book --seed 7`.")
+
+    st.subheader("Pages")
+    st.markdown(
+        "- **Single counterparty** - exposure, PFE, CVA (independent / beta-dial / CIR++), SA-CCR for one CP.\n"
+        "- **Bank book** - aggregate CVA / EAD across all 20 CPs with rating and sector breakdowns.\n"
+        "- **Pre-deal pricing** - incremental CVA and a bp-of-notional spread for a hypothetical new trade.\n"
+        "- **Model validation** - rolling-window backtest of the risk factors (Kupiec and CvM, traffic lights).\n"
+        "- **CVA risk & capital** - IR / FX / CS sensitivities ladder, BA-CVA vs SA-CVA capital, hedge views."
+    )
+
+    st.subheader("Resources")
+    _sources = DEFAULTS.get("data_sources", {})
+    md_lines = [
+        "- [Model document (PDF)](docs/model_document.pdf) - 12-page methodology, testing and limitations.",
+        "- [Repo on GitHub](https://github.com/Sumit642-ai/ccr-engine)",
+    ]
+    for kind, s in _sources.items():
+        md_lines.append(f"- [{kind}]({s['url']}) - {s['source']}")
+    st.markdown("\n".join(md_lines))
+
+    st.divider()
+    st.caption("Written as an interview portfolio project. Figures move slightly with path count; "
+                "headline results use 10,000 paths.")
+    st.stop()
 
 
 # =========================================================================================
@@ -969,9 +1027,9 @@ st.divider()
 sources = DEFAULTS.get("data_sources", {})
 footer = [f"Params source: **{config.PARAM_SOURCE}** (data/calibrated_params.json + CCIL ZCYC curve)"]
 if DEFAULTS["source"] == "calibrated":
+    footer.append(f"Data as of: **{DEFAULTS.get('calibration_date', '?')}**")
     footer.append(f"last rate: {DEFAULTS.get('last_rate_date', '?')}")
     footer.append(f"last FX: {DEFAULTS.get('last_fx_date', '?')}")
-    footer.append(f"calibrated on: {DEFAULTS.get('calibration_date', '?')}")
 for kind, s in sources.items():
     footer.append(f"[{kind}]({s['url']}) - {s['source']}")
 st.caption(" | ".join(footer))
