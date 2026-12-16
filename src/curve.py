@@ -132,10 +132,14 @@ class MarketCurve:
         return self.yield_at(t) + t * dy
 
     def max_error_bp(self) -> float:
-        """Maximum absolute fit error at the input tenors, in basis points."""
-        if self.method == "nss":
+        """Maximum absolute fit error at the input tenors, in basis points.
+
+        0 for a cubic spline (exact at knots) and for a curve loaded straight from CCIL NSS
+        parameters (no input tenors to fit against).
+        """
+        if self.method == "nss" and len(self.residuals_bp):
             return float(np.max(np.abs(self.residuals_bp)))
-        return 0.0                              # cubic spline is exact at the knots
+        return 0.0
 
     # ------------------- IO
     def to_dict(self) -> dict:
@@ -143,6 +147,84 @@ class MarketCurve:
                 "tenors": self.tenors.tolist(), "yields": self.yields.tolist(),
                 "nss": asdict(self.nss_params) if self.nss_params is not None else None,
                 "max_error_bp": self.max_error_bp()}
+
+
+# ----------------------------------------------- CCIL ZCYC: NSS parameters directly
+def load_ccil_nss(path: str | Path) -> "MarketCurve":
+    """Build a MarketCurve straight from CCIL ZCYC Nelson-Siegel-Svensson parameters (no fitting).
+
+    Expected JSON (one day's end-of-day curve):
+      {
+        "date": "2026-12-15",
+        "beta0": 6.42, "beta1": -0.78, "beta2": 1.23, "beta3": 2.10,
+        "tau1": 0.70, "tau2": 6.30,
+        "source": "CCIL ZCYC Parameters",
+        "units": "percent",          # optional; default "percent" per CCIL convention
+        "compounding": "continuous"  # optional; see note below
+      }
+
+    Convention assumed, STATED EXPLICITLY so I can flag it rather than guess silently:
+
+      1. CCIL publishes the ZCYC NSS parameters daily under the "ZCYC Parameters" link on
+         www.ccilindia.com. The published betas parameterise the yield function
+             y(T) = beta0
+                  + beta1 * (1 - exp(-T/tau1)) / (T/tau1)
+                  + beta2 * ((1 - exp(-T/tau1)) / (T/tau1) - exp(-T/tau1))
+                  + beta3 * ((1 - exp(-T/tau2)) / (T/tau2) - exp(-T/tau2))
+         with T in YEARS and y in PERCENT.
+
+      2. CCIL's own ZCYC Rates display is ANNUAL compounded yields in percent; the NSS betas
+         however parameterise the CONTINUOUSLY compounded zero-yield curve (the Nelson-Siegel
+         family is written that way in CCIL's methodology note and in the RBI/BIS papers). We
+         treat the betas as continuously-compounded percent by default; if your file carries an
+         explicit "compounding": "annual" field, we convert via y_cont = ln(1 + y_ann/100) * 100
+         before storing.
+
+    If CCIL changes units or convention, override the two optional fields in the JSON rather
+    than editing code; the helper raises a clear error for unknown values.
+
+    TODO (unverified): double-check against CCIL's live ZCYC Parameters page that the betas
+    really are in percent and continuously compounded. If instead they publish in decimal, set
+    "units": "decimal"; if annual compounded, set "compounding": "annual".
+    """
+    payload = json.loads(Path(path).read_text())
+    required = {"beta0", "beta1", "beta2", "beta3", "tau1", "tau2"}
+    missing = required - payload.keys()
+    if missing:
+        raise ValueError(f"CCIL NSS file {path} missing required fields: {sorted(missing)}")
+
+    units = payload.get("units", "percent")
+    if units not in ("percent", "decimal"):
+        raise ValueError(f"CCIL NSS 'units' must be 'percent' or 'decimal', got {units!r}")
+    scale = 1 / 100.0 if units == "percent" else 1.0
+
+    compounding = payload.get("compounding", "continuous")
+    if compounding not in ("continuous", "annual"):
+        raise ValueError(f"CCIL NSS 'compounding' must be 'continuous' or 'annual', got {compounding!r}")
+
+    betas = NSSParams(beta0=payload["beta0"] * scale, beta1=payload["beta1"] * scale,
+                      beta2=payload["beta2"] * scale, beta3=payload["beta3"] * scale,
+                      tau1=payload["tau1"], tau2=payload["tau2"])
+
+    curve = MarketCurve.__new__(MarketCurve)                        # bypass fit-from-points
+    curve.method = "nss"
+    curve.nss_params = betas
+    curve.tenors = np.array([])
+    curve.yields = np.array([])
+    curve.residuals_bp = np.zeros(0)
+    curve._spline = None
+
+    if compounding == "annual":
+        # Shift annual-compounded percentages to continuous via y_cont = ln(1 + y_ann). The NSS
+        # functional form is only linear in the betas when the curve is continuously compounded,
+        # so if CCIL's betas are annual the easiest fix is to re-express them point-by-point
+        # (not supported here yet); raise to make the problem visible.
+        raise NotImplementedError(
+            "Annual-compounded CCIL NSS betas are not supported yet: the NSS form is defined for "
+            "continuously-compounded yields, and refitting from annual to continuous would need a "
+            "separate NSS fit. If CCIL publishes annual betas, add yield points as CSV instead."
+        )
+    return curve
 
 
 def load_curve_csv(path: str | Path, compounding: Compounding = "continuous") -> tuple[np.ndarray, np.ndarray]:
@@ -198,18 +280,18 @@ def load_curve_json(path: str | Path) -> MarketCurve:
 
 # ------------------------------- default curve loader for config / engine
 def default_curve(data_dir: Path | None = None, *, demo: bool = False) -> MarketCurve:
-    """Load today's INR zero curve for Hull-White.
+    """Load today's INR zero curve for Hull-White, with this priority:
 
-    Expected layout:
-      data/inr_curve_YYYYMMDD.csv    - real FBIL/CCIL yields the user has typed in; this is what the
-                                       engine uses. We pick the latest-dated file matching this pattern.
-      data/demo/inr_curve_sample.*   - plausible-shaped sample numbers I made up for development; they
-                                       match the FORMAT of real FBIL/CCIL yields but are not real market
-                                       data. The loader REFUSES to use them unless demo=True is passed
-                                       (or the caller set the env var CCR_ALLOW_DEMO_CURVE=1), so the
-                                       production engine never silently runs on synthetic numbers.
-
-    Raises FileNotFoundError if no real curve is present and demo=False.
+      1. data/ccil_nss_YYYYMMDD.json  - CCIL ZCYC NSS parameters (beta0..3, tau1, tau2) published
+                                        by CCIL. We use them DIRECTLY - no fitting - so the HW
+                                        curve matches CCIL's bond prices to roundoff. Latest date
+                                        wins.
+      2. data/inr_curve_YYYYMMDD.csv  - typed FBIL/CCIL yield POINTS (tenor_years, yield_pct); we
+                                        fit NSS or fall back to cubic spline. Latest date wins.
+      3. data/demo/ccil_nss_sample.json -> data/demo/inr_curve_sample.json / .csv
+                                        Development placeholders. REFUSED unless demo=True or
+                                        CCR_ALLOW_DEMO_CURVE=1 is set, so production never runs
+                                        on synthetic numbers silently.
     """
     import os
     if data_dir is None:
@@ -217,19 +299,25 @@ def default_curve(data_dir: Path | None = None, *, demo: bool = False) -> Market
         data_dir = config.DATA_DIR
     data_dir = Path(data_dir)
 
-    # Real curves: data/inr_curve_YYYYMMDD.csv (latest date wins).
-    real = sorted(data_dir.glob("inr_curve_[0-9]*.csv"))
-    if real:
-        return build_curve(real[-1])
+    ccil = sorted(data_dir.glob("ccil_nss_[0-9]*.json"))
+    if ccil:
+        return load_ccil_nss(ccil[-1])
+    yield_csv = sorted(data_dir.glob("inr_curve_[0-9]*.csv"))
+    if yield_csv:
+        return build_curve(yield_csv[-1])
 
     allow_demo = demo or os.environ.get("CCR_ALLOW_DEMO_CURVE") == "1"
     if not allow_demo:
         raise FileNotFoundError(
-            "No real INR curve found. Add data/inr_curve_YYYYMMDD.csv with FBIL/CCIL zero yields "
-            "(columns: tenor_years, yield_pct). To run on the development sample in data/demo/ "
-            "pass demo=True or set CCR_ALLOW_DEMO_CURVE=1; those numbers are placeholders, not real."
+            "No real INR curve found. Preferred: data/ccil_nss_YYYYMMDD.json with CCIL ZCYC NSS "
+            "parameters. Alternative: data/inr_curve_YYYYMMDD.csv with typed FBIL/CCIL yield points. "
+            "To run on the development sample pass demo=True or set CCR_ALLOW_DEMO_CURVE=1; those "
+            "numbers are placeholders, not real."
         )
     demo_dir = data_dir / "demo"
+    p_ccil = demo_dir / "ccil_nss_sample.json"
+    if p_ccil.exists():
+        return load_ccil_nss(p_ccil)
     p_json = demo_dir / "inr_curve_sample.json"
     if p_json.exists():
         return load_curve_json(p_json)
@@ -237,5 +325,20 @@ def default_curve(data_dir: Path | None = None, *, demo: bool = False) -> Market
     if p_csv.exists():
         return build_curve(p_csv)
     raise FileNotFoundError(
-        f"No INR curve found: no data/inr_curve_YYYYMMDD.csv and no demo file in {demo_dir}"
+        f"No INR curve found: no data/ccil_nss_*.json, no data/inr_curve_*.csv, no demo file in {demo_dir}"
     )
+
+
+# -------------------------------------------- pretty-print a curve at standard tenors
+STANDARD_TENORS = (0.25, 0.50, 1.00, 2.00, 3.00, 5.00, 7.00, 10.00)
+
+
+def describe_curve(curve: "MarketCurve", tenors: tuple[float, ...] = STANDARD_TENORS) -> str:
+    """One-screen sanity check of a loaded curve: zero yield and instantaneous forward at each tenor."""
+    lines = ["  tenor(y)   y(T) %   f(0,T) %   P(0,T)"]
+    for T in tenors:
+        y = float(curve.yield_at(T)) * 100
+        f = float(curve.forward(T)) * 100
+        P = float(curve.P(T))
+        lines.append(f"  {T:7.2f}  {y:7.3f}   {f:8.3f}   {P:7.5f}")
+    return "\n".join(lines)

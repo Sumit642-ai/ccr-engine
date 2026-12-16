@@ -13,7 +13,7 @@ import pandas as pd
 
 from src import config
 from src.config import CRORE, LGD, MPOR_YEARS, SPREAD_OVER_PAR, SimulationConfig
-from src.curve import default_curve
+from src.curve import default_curve, describe_curve
 from src.engine import compute_metrics, run_simulation
 from src.rate_model import build_rate_model
 from src.revalue import build_trades
@@ -67,14 +67,35 @@ def _reconcile_swaps() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def main() -> None:
-    curve = default_curve(demo=True)                                  # dev run; prod uses real CSV
-    y10_market = float(curve.yield_at(10.0)) * 100
-    print(f"Curve source: method = {curve.method}; max fit error = {curve.max_error_bp():.2f} bp")
-    if curve.method == "nss" and curve.residuals_bp is not None:
+def _curve_banner(curve, data_dir: Path) -> None:
+    """Report which file the curve was loaded from, its method, and zero rates at standard tenors."""
+    import json
+    ccil = sorted(data_dir.glob("ccil_nss_[0-9]*.json"))
+    yc = sorted(data_dir.glob("inr_curve_[0-9]*.csv"))
+    if ccil:
+        payload = json.loads(ccil[-1].read_text())
+        src = f"CCIL ZCYC NSS parameters: {ccil[-1].name} (date = {payload.get('date', '?')})"
+    elif yc:
+        src = f"Typed yield points: {yc[-1].name}"
+    else:
+        src = "DEMO data/demo/ccil_nss_sample.json (not real CCIL data; add data/ccil_nss_YYYYMMDD.json)"
+    print(f"Curve source: {src}")
+    print(f"Method = {curve.method}; max fit error = {curve.max_error_bp():.2f} bp "
+          "(0 when loaded directly from CCIL NSS params)")
+    if curve.method == "nss" and len(curve.residuals_bp):
         for t, r in zip(curve.tenors, curve.residuals_bp):
             print(f"  T = {t:5.2f}y  residual = {r:+.2f} bp")
     print()
+    print("Zero curve at standard tenors (sanity-check vs CCIL ZCYC Rates page):")
+    print(describe_curve(curve))
+    print()
+
+
+def main() -> None:
+    from src import config as _cfg
+    curve = default_curve(demo=True)                                  # dev run; prod uses real CSV
+    y10_market = float(curve.yield_at(10.0)) * 100
+    _curve_banner(curve, _cfg.DATA_DIR)
     print("Per-swap reconciliation (at_market, PV = N * A * spread_sign):")
     print(_reconcile_swaps().round(4).to_string(index=False, float_format=lambda x: f"{x:.4f}"))
     print()
