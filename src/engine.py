@@ -17,6 +17,7 @@ import pandas as pd
 
 from src import config
 from src.config import CRORE, MPOR_YEARS, SimulationConfig
+from src.credit_model import CIRParams, cva_cir, feller_condition, pathwise_survival_cir
 from src.cva import (cs01, cva_by_bucket, cva_independent, cva_wrong_way, hazard_rate, total_notional)
 from src.exposure import (effective_ee, effective_epe, epe, exposure_cases, profile,
                           values_on_main_and_lookback)
@@ -26,6 +27,7 @@ from src.simulate import simulate_all
 
 
 WWR_GRID = (-1.0, -0.5, 0.0, 0.5, 1.0)
+RHO_GRID = (-0.5, -0.25, 0.0, 0.25, 0.5)   # CIR++ correlation grid for the stochastic-intensity WWR model
 
 
 @contextlib.contextmanager
@@ -64,6 +66,7 @@ def run_simulation(scenario: str, r0: float, a: float, b: float, sigma: float, s
     return {"v_main": v_main, "v_look": v_look, "times": times_main, "disc": disc_main, "rates": rates_main,
             "ids": ids, "trades": trades, "v_today": v_today, "values_all": values[:, 0, :],
             "scenario": scenario, "rate_model": cfg.rate_model,
+            "z_rate": sim["z_rate"], "sim_time": sim["time"],
             "cfg_params": {"spot": spot, "r_usd": r_usd}}
 
 
@@ -89,11 +92,38 @@ def run_simulation_for_trades(trades: dict[str, dict], r0: float, a: float, b: f
     return {"v_main": v_main, "v_look": v_look, "times": times_main, "disc": disc_main, "rates": rates_main,
             "ids": ids, "trades": trades, "v_today": v_today, "values_all": values[:, 0, :],
             "scenario": "custom", "rate_model": cfg.rate_model,
+            "z_rate": sim["z_rate"], "sim_time": sim["time"],
             "cfg_params": {"spot": spot, "r_usd": r_usd}}
 
 
+def _cir_curve(sim: dict[str, Any], E_main: np.ndarray, D_main: np.ndarray,
+               times_main: np.ndarray, lam: float, lgd: float,
+               cir: CIRParams) -> tuple[dict[float, float], dict[str, Any]]:
+    """Evaluate the CIR++ CVA for each rho in RHO_GRID (shared rate paths, CRN).
+
+    The CIR process is simulated on the FULL (possibly uneven) grid that drove the rates, using the
+    stored z_rate shocks so corr(dW_lambda, dW_rate) = rho is exact; survivals are then read on the
+    monthly main dates. Returns (rho -> CVA in rupees, feller-condition info).
+    """
+    t_full, z_rate = sim["sim_time"], sim["z_rate"]
+    main_idx = np.searchsorted(t_full, times_main)                       # main dates inside the full grid
+    kappa, theta = cir.kappa, (lam if cir.theta is None else cir.theta)
+    ok, value = feller_condition(kappa, theta, cir.sigma_l)
+    feller = {"satisfied": bool(ok), "slack": float(value),
+              "params": {"kappa": kappa, "theta": theta, "sigma_l": cir.sigma_l,
+                         "y0": (lam if cir.y0 is None else cir.y0)}}
+    curve: dict[float, float] = {}
+    for rho_ in RHO_GRID:
+        cir_rho = CIRParams(kappa=cir.kappa, theta=cir.theta, sigma_l=cir.sigma_l, y0=cir.y0, rho=rho_)
+        S_full, _ = pathwise_survival_cir(t_full, z_rate, cir_rho, lam)
+        S_main = S_full[:, main_idx]
+        curve[rho_] = cva_cir(E_main, D_main, times_main, S_main, lgd)
+    return curve, feller
+
+
 def compute_metrics(sim: dict[str, Any], use_collateral: bool, threshold: float, mta: float, mpor_bd: int,
-                    credit_spread: float, lgd: float, beta: float) -> dict[str, Any]:
+                    credit_spread: float, lgd: float, beta: float,
+                    cir: CIRParams | None = None) -> dict[str, Any]:
     """Exposure profiles, CVA (independent and wrong-way), CS01, SA-CCR, and the dashboard tables.
 
     Collateral off means the main case is "Netted" (threshold used for the collateralised case is left
@@ -115,6 +145,9 @@ def compute_metrics(sim: dict[str, Any], use_collateral: bool, threshold: float,
     wwr_curve = {b_: cva_wrong_way(cases[main_case], disc, rates, times, lam, lgd, b_) for b_ in WWR_GRID}
     wwr_selected = (wwr_curve[beta] if beta in wwr_curve
                     else cva_wrong_way(cases[main_case], disc, rates, times, lam, lgd, beta))
+    # ---- CIR++ stochastic-intensity WWR: a rho-grid of CVA using the same rate paths (CRN).
+    cir_params = cir if cir is not None else CIRParams()
+    cir_curve, cir_feller = _cir_curve(sim, cases[main_case], disc, times, lam, lgd, cir_params)
     saccr_kwargs = dict(trades=trades, V=V, C=0.0, nica=0.0, threshold=threshold, mta=mta,
                         mpor_bd=mpor_bd, spot=sim["cfg_params"]["spot"])
     sac_u = saccr_netting_set(margined=False, **saccr_kwargs)
@@ -130,6 +163,7 @@ def compute_metrics(sim: dict[str, Any], use_collateral: bool, threshold: float,
         "eepe": {k: effective_epe(p["EE"].to_numpy(), times) for k, p in profiles.items()},
         "effective_ee": {k: effective_ee(p["EE"].to_numpy()) for k, p in profiles.items()},
         "cva": cva, "wwr_curve": wwr_curve, "wwr_selected": wwr_selected,
+        "cir_curve": cir_curve, "cir_feller": cir_feller, "cir_params": cir_params,
         "cs01": cs01(ee_disc_main, times, credit_spread, lgd),
         "by_year": by_year,
         # SA-CCR

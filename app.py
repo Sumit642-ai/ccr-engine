@@ -119,7 +119,7 @@ def cached_metrics(scenario: str, r0: float, a: float, b: float, sigma: float, s
 def _reset_to_calibrated() -> None:
     """Reset every widget to its calibrated default by clearing its session_state key, then rerun."""
     for k in ("scenario", "rate_model", "use_collateral", "threshold_cr", "mta_cr", "mpor_bd", "credit_bp",
-              "lgd", "beta", "sigma_mult", "sigma_fx_mult", "n_paths", "seed"):
+              "lgd", "beta", "wwr_model", "rho_cir", "sigma_mult", "sigma_fx_mult", "n_paths", "seed"):
         st.session_state.pop(k, None)
     st.rerun()
 
@@ -181,8 +181,19 @@ with st.sidebar:
     st.subheader("Credit")
     credit_bp = st.slider("Credit spread (bp)", 50, 1000, 250, 10, key="credit_bp")
     lgd = st.slider("LGD", 0.1, 0.9, 0.60, 0.05, key="lgd")
+    wwr_model = st.radio("WWR model", ("beta dial", "CIR++"), index=0, key="wwr_model",
+                          help="Beta dial: deterministic stress on the hazard rate. "
+                               "CIR++: stochastic default intensity dy=k(theta-y)dt+sigma*sqrt(y)dW, "
+                               "correlated to rates by rho; a proper joint credit-rate model.")
     beta = st.slider("Wrong-way beta", -1.0, 1.0, 0.0, 0.1, key="beta",
-                     help="0 = independent. Positive = default likelier when rates are high.")
+                     help="0 = independent. Positive = default likelier when rates are high. "
+                          "Used by the 'beta dial' model only.",
+                     disabled=(wwr_model == "CIR++"))
+    rho_cir = st.slider("CIR++ rho (intensity-rate corr)", -0.5, 0.5, 0.0, 0.05, key="rho_cir",
+                         help="Correlation between the stochastic intensity shock and the rate shock. "
+                              "Positive => defaults cluster on high-rate paths (where a pay-fixed book "
+                              "is in the money).",
+                         disabled=(wwr_model == "beta dial"))
 
     st.subheader("Model volatility (x calibrated)")
     sigma_mult = st.slider("Rate vol multiplier", 0.5, 1.5, 1.0, 0.05, key="sigma_mult")
@@ -825,18 +836,36 @@ def _plot_cva_by_year(by_year: pd.DataFrame) -> go.Figure:
     return fig
 
 
-def _plot_wwr_curve(wwr_curve: dict, selected_beta: float, selected_cva: float) -> go.Figure:
-    """Chart 4: CVA as a function of the wrong-way-risk beta, with the selected beta marked."""
+def _plot_wwr_curve(wwr_curve: dict, selected_beta: float, selected_cva: float,
+                    cir_curve: dict | None = None, selected_rho: float | None = None,
+                    model: str = "beta dial") -> go.Figure:
+    """Chart 4: CVA vs the WWR dial. Shows the beta curve and, when available, the CIR++ rho curve
+    on a secondary x-axis. The red X marks whichever model is active in the sidebar."""
     betas = list(wwr_curve)
     fig = go.Figure(go.Scatter(x=betas, y=[v / CRORE for v in wwr_curve.values()], mode="lines+markers",
-                               name="CVA", line=dict(color="#8E44AD", width=2.4),
-                               marker=dict(size=9)))
-    fig.add_trace(go.Scatter(x=[selected_beta], y=[selected_cva / CRORE], mode="markers",
-                             name=f"selected beta = {selected_beta:+.1f}",
-                             marker=dict(size=14, color="#E74C3C", symbol="x", line=dict(width=2))))
-    fig.update_layout(title="CVA vs wrong-way beta", xaxis_title="beta",
-                      yaxis_title="crore", height=350, margin=dict(l=40, r=20, t=50, b=40),
-                      legend=dict(orientation="h", y=1.1))
+                               name="beta dial", line=dict(color="#8E44AD", width=2.4),
+                               marker=dict(size=9), xaxis="x"))
+    if cir_curve:
+        rhos = list(cir_curve)
+        fig.add_trace(go.Scatter(x=rhos, y=[v / CRORE for v in cir_curve.values()], mode="lines+markers",
+                                 name="CIR++ (rho)", line=dict(color="#16A085", width=2.4, dash="dash"),
+                                 marker=dict(size=9), xaxis="x2"))
+    if model == "CIR++" and selected_rho is not None:
+        fig.add_trace(go.Scatter(x=[selected_rho], y=[selected_cva / CRORE], mode="markers",
+                                 name=f"selected rho = {selected_rho:+.2f}",
+                                 marker=dict(size=14, color="#E74C3C", symbol="x", line=dict(width=2)),
+                                 xaxis="x2"))
+    else:
+        fig.add_trace(go.Scatter(x=[selected_beta], y=[selected_cva / CRORE], mode="markers",
+                                 name=f"selected beta = {selected_beta:+.1f}",
+                                 marker=dict(size=14, color="#E74C3C", symbol="x", line=dict(width=2)),
+                                 xaxis="x"))
+    fig.update_layout(title="CVA vs WWR dial (beta dial vs CIR++ rho)",
+                      xaxis=dict(title="beta (dial)", range=[-1.05, 1.05]),
+                      xaxis2=dict(title="rho (CIR++)", overlaying="x", side="top",
+                                  range=[-0.55, 0.55]),
+                      yaxis_title="crore", height=380, margin=dict(l=40, r=20, t=70, b=40),
+                      legend=dict(orientation="h", y=1.18))
     return fig
 
 
@@ -848,8 +877,17 @@ col_b.plotly_chart(_plot_ee_three_cases(metrics["profiles"], metrics["main_case"
 
 col_c, col_d = st.columns(2)
 col_c.plotly_chart(_plot_cva_by_year(metrics["by_year"]), use_container_width=True)
-col_d.plotly_chart(_plot_wwr_curve(metrics["wwr_curve"], float(beta), metrics["wwr_selected"]),
+_wwr_selected_val = (metrics["cir_curve"].get(float(rho_cir)) if wwr_model == "CIR++"
+                     else metrics["wwr_selected"])
+col_d.plotly_chart(_plot_wwr_curve(metrics["wwr_curve"], float(beta), _wwr_selected_val,
+                                    cir_curve=metrics["cir_curve"],
+                                    selected_rho=float(rho_cir), model=wwr_model),
                    use_container_width=True)
+_feller = metrics["cir_feller"]
+st.caption(f"CIR++ params: kappa={_feller['params']['kappa']}, theta={_feller['params']['theta']:.4f}, "
+           f"sigma_l={_feller['params']['sigma_l']}, y0={_feller['params']['y0']:.4f}; "
+           f"Feller 2*k*theta - sigma_l^2 = {_feller['slack']:+.4f} "
+           f"({'satisfied (y>0 strictly)' if _feller['satisfied'] else 'VIOLATED - full-truncation clamp used'}).")
 
 
 # ---------------------------------------------------------------- tables
@@ -880,6 +918,12 @@ with st.expander("How it works"):
 - **CVA.** `CVA = LGD * sum of EE_disc(t_i) * PD(t_{i-1}, t_i)`, with `PD = S(t_{i-1}) - S(t_i)` from
   the flat hazard `lambda = spread / LGD`. Wrong-way risk ties the path-wise hazard to the rate on
   that path, and `c(t)` is solved date by date so the AVERAGE survival still matches `exp(-lambda t)`.
+- **CIR++ wrong-way risk.** A stochastic default intensity
+  `lambda(t) = y(t) + phi(t)` with
+  `dy = kappa (theta - y) dt + sigma_l sqrt(y) dW_lambda` and
+  `corr(dW_lambda, dW_rate) = rho`. The Brigo-Mercurio shift `phi(t) = lam t + ln P_CIR(0, t)`
+  pins the average survival to `exp(-lam t)`; `rho` is the dial. This is a *model*, not a stress
+  dial: `rho = 0` recovers the independent CVA within MC error.
 - **SA-CCR.** Basel CRE52: `EAD = 1.4 (RC + multiplier x AddOn)`. IR add-on uses supervisory duration
   per bucket and the 1.4/0.6 correlations; FX add-on is 4% of the sum of adjusted notionals (one
   USD/INR hedging set). Margined RC has a floor of `TH + MTA - NICA`; margined EAD is capped at the
@@ -896,6 +940,12 @@ with st.expander("Assumptions & limitations"):
 - **Flat credit curve.** A single spread, flat in time, with 60% LGD. No ratings migration.
 - **`beta` is a stress dial, not a calibrated correlation.** Raising `beta` shows the sensitivity of
   CVA to wrong-way risk; a positive `beta` would need a credit-rate joint model to calibrate.
+- **CIR++ is a proper joint model but still uses illustrative parameters.** `kappa`, `theta`, `sigma_l`
+  and `rho` are set by eye (spread vol ~40-60%/y). Real calibration would use a history of Indian
+  corporate bond or CDS spreads by rating, regressed against short-rate changes, to estimate `rho`
+  and the intensity vol. The model BEATS the beta dial because `rho = 0` returns the independent
+  CVA (unlike beta = 0 which only approximately matches after the shift calibration), the intensity
+  stays non-negative by construction, and the stress has a time-series interpretation.
 - **Monthly margining.** The CSA is applied on the monthly grid with a `MPOR`-shifted value. Real
   daily margining would reduce exposure further.
 - **One counterparty, one netting set.** No CCP, no multi-counterparty aggregation.

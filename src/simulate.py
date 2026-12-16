@@ -133,4 +133,4 @@ def simulate_all(cfg: SimulationConfig, mpor: float = 0.0) -> dict[str, np.ndarr
     rates = model.simulate(model.r0, time, z_rate)
     fx = simulate_fx_gbm(cfg.spot, rates, cfg.r_usd, cfg.sigma_fx, dts, z_fx)
     return {"time": time, "rates": rates, "fx": fx, "main_idx": main_idx, "lookback_idx": lookback_idx,
-            "rate_model": cfg.rate_model}
+            "rate_model": cfg.rate_model, "z_rate": z_rate}

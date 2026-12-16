@@ -23,6 +23,7 @@ import pandas as pd
 
 from src import config
 from src.config import CRORE, MPOR_YEARS, SimulationConfig
+from src.credit_model import CIRParams, cva_cir, pathwise_survival_cir
 from src.cva import cs01, cva_independent, cva_wrong_way, hazard_rate
 from src.exposure import (collateral_balance, effective_epe, epe, exposure_collateralised, profile)
 from src.revalue import (fx_forward_values_on_grid, stochastic_discount, swap_values_on_grid)
@@ -112,6 +113,22 @@ def _summary_for_cp(cp_id: str, meta: dict, csa: dict, trades: dict, sim: dict, 
 
 
 # ------------------------------------------------------------------- top-level API
+def cir_curve_for_cp(sim: dict, E_main: np.ndarray, D_main: np.ndarray, times_main: np.ndarray,
+                     lam: float, lgd: float, rhos: tuple[float, ...],
+                     cir_base: CIRParams | None = None) -> dict[float, float]:
+    """Evaluate the CIR++ CVA for one counterparty on a grid of rho values. Shared rate paths."""
+    t_full, z_rate = sim["time"], sim["z_rate"]
+    main_idx = np.searchsorted(t_full, times_main)
+    base = cir_base or CIRParams()
+    out: dict[float, float] = {}
+    for rho_ in rhos:
+        cir_rho = CIRParams(kappa=base.kappa, theta=base.theta, sigma_l=base.sigma_l,
+                            y0=base.y0, rho=rho_)
+        S_full, _ = pathwise_survival_cir(t_full, z_rate, cir_rho, lam)
+        out[rho_] = cva_cir(E_main, D_main, times_main, S_full[:, main_idx], lgd)
+    return out
+
+
 def run_bank_book(book: dict[str, pd.DataFrame], cfg: SimulationConfig, *,
                   use_collateral: bool = True, beta: float = 0.0,
                   keep_ee_profiles: bool = True, verbose: bool = True
