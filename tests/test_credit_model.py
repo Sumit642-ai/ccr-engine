@@ -6,7 +6,8 @@ import pytest
 
 from src import config
 from src.config import CREDIT_SPREAD, LGD, MPOR_YEARS, SimulationConfig
-from src.credit_model import (CIRParams, cir_shift, cir_survival, cva_cir, feller_condition,
+from src.credit_model import (CIRParams, adjust_params_for_positivity, brigo_mercurio_positivity,
+                               cir_phi, cir_shift, cir_survival, cva_cir, feller_condition,
                                pathwise_survival_cir, simulate_cir)
 from src.cva import cva_independent, cva_wrong_way, hazard_rate
 from src.exposure import exposure_cases, profile, values_on_main_and_lookback
@@ -82,13 +83,43 @@ def test_pathwise_survival_valid_and_matches_market_on_average(data):
 
 
 def test_intensity_never_negative_under_stress(data):
-    """Push Feller to fail: sigma_l so large that 2 kappa theta < sigma_l^2 - lambda still clamped."""
+    """lambda(t) = y(t) + phi(t) stays >= 0 under stressed CIR parameters.
+
+    Covers BOTH pieces: y >= 0 from full-truncation Euler AND phi >= 0 from the Brigo-Mercurio
+    condition. Pushes Feller to fail (2*kappa*theta < sigma_l^2) so we exercise the clamp.
+    """
     cir = CIRParams(kappa=0.1, sigma_l=0.5)
     ok, _ = feller_condition(cir.kappa, LAM, cir.sigma_l)
     assert not ok, "the test parameters should violate Feller"
     S, y = pathwise_survival_cir(data["times_full"], data["z_rate"], cir, LAM)
     assert np.all(y >= 0.0)
     assert np.all(S >= 0.0) and np.all(S <= 1 + 1e-9)
+    # phi(t) check: with y0 = theta = lam the Brigo-Mercurio condition holds on the grid, so
+    # the total intensity lambda = y + phi stays >= 0 path-by-path (y clamped at 0, phi >= 0).
+    phi = cir_phi(data["times_full"], LAM, cir.kappa, LAM, cir.sigma_l, LAM)
+    assert np.all(phi >= -1e-9), f"phi dipped negative; min = {phi.min():.3e}"
+    lam_paths = y + phi[None, :]
+    assert np.all(lam_paths >= -1e-9), "total intensity y + phi went negative"
+
+
+def test_brigo_mercurio_condition_detects_violation():
+    """Starting y0 > lam puts phi(0) = lam - y0 < 0: the checker must catch it, and adjust fixes it."""
+    times = np.linspace(0, 10, 121)
+    bad_y0 = 2.0 * LAM
+    ok, min_phi, _ = brigo_mercurio_positivity(times, bad_y0, kappa=0.5, theta=LAM,
+                                                sigma_l=0.08, lam=LAM)
+    assert not ok and min_phi < 0
+    k2, th2, sl2, y2 = adjust_params_for_positivity(bad_y0, 0.5, LAM, 0.08, LAM, times)
+    assert y2 <= LAM + 1e-12
+    ok2, _, _ = brigo_mercurio_positivity(times, y2, k2, th2, sl2, LAM)
+    assert ok2
+
+
+def test_defaults_satisfy_brigo_mercurio_on_simulation_grid(data):
+    """The shipped defaults (y0 = theta = lam) keep phi >= 0 on the actual simulation grid."""
+    ok, mn, _ = brigo_mercurio_positivity(data["times_full"], LAM, kappa=0.5, theta=LAM,
+                                           sigma_l=0.10, lam=LAM)
+    assert ok, f"phi dipped to {mn:.3e} under defaults; grid positivity failed"
 
 
 # ---------------------------------------------------------------- CVA behaviour

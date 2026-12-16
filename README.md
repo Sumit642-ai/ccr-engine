@@ -393,6 +393,14 @@ m_CVA = 1.0, IR −30 %, FX −50 %). What remains in `src.cva_capital.MAR50_OPE
 - Vasicek, when selected, matches only `r_0` and a long-run mean, so at-par swaps have a small
   residual value at t=0; Hull-White prices them at exactly 0.
 - Flat credit curve, no ratings migration. β is a stress dial, not a calibrated WWR correlation.
+- **CIR++ wrong-way risk (Upgrade 6).** The stochastic-intensity model ships alongside the β dial;
+  defaults are `kappa = 0.5`, `theta = y0 = lambda = spread/LGD`, `sigma_l` widening with rating
+  (0.06 AAA → 0.18 B), `rho ∈ [-0.5, +0.5]`. Feller and Brigo-Mercurio `phi ≥ 0` are checked at
+  startup; `rho = 0` matches the independent CVA within MC error. **CIR++ WWR is milder than the β
+  dial because intensity-model WWR is bounded by spread volatility**; severe WWR (sovereign-financial
+  loops, commodity-producer vs oil) needs **jump-diffusion intensity or copula models**. `rho` for
+  real would be the correlation of the standardised model innovations (not regression residuals) of
+  the short rate and the log-spread per rating bucket.
 - Monthly margining; daily margining would cut exposure further.
 - No DVA. The legacy 7 % book is deep OTM, so the CVA number nearly vanishes; the loss is on the
   bank's side there.

@@ -941,11 +941,22 @@ with st.expander("Assumptions & limitations"):
 - **`beta` is a stress dial, not a calibrated correlation.** Raising `beta` shows the sensitivity of
   CVA to wrong-way risk; a positive `beta` would need a credit-rate joint model to calibrate.
 - **CIR++ is a proper joint model but still uses illustrative parameters.** `kappa`, `theta`, `sigma_l`
-  and `rho` are set by eye (spread vol ~40-60%/y). Real calibration would use a history of Indian
-  corporate bond or CDS spreads by rating, regressed against short-rate changes, to estimate `rho`
-  and the intensity vol. The model BEATS the beta dial because `rho = 0` returns the independent
-  CVA (unlike beta = 0 which only approximately matches after the shift calibration), the intensity
-  stays non-negative by construction, and the stress has a time-series interpretation.
+  and `rho` are set by eye (spread vol ~40-60%/y, widening with rating from AAA to B). Real
+  calibration would use a history of Indian corporate bond or CDS spreads by rating. `rho` is then
+  the **correlation of the standardised model innovations** of the short rate and the log-intensity
+  (or log-spread) — the innovation of an AR(1) / CIR fit on each series, standardised to unit
+  variance — **not** regression residuals. `sigma_l` comes from the vol of those spread innovations,
+  `kappa` from the mean-reversion speed of the spread series. The model beats the beta dial because
+  `rho = 0` returns the independent CVA (unlike `beta = 0` which only approximately matches),
+  intensity stays non-negative by construction (Feller + Brigo-Mercurio phi >= 0), and the stress
+  has a time-series interpretation.
+- **Why CIR++ WWR is milder than the beta dial.** In any intensity model with a lognormal-like spread
+  process, WWR is bounded by the **spread volatility**: the hazard rate cannot deviate from its
+  deterministic mean by more than a few times `sigma_l * sqrt(dt)` per step, so CVA uplift
+  saturates even at `rho = +1`. The beta dial has no such bound — it multiplicatively scales the
+  hazard by `exp(beta * z_rate)` with no cap. For severe WWR in practice (sovereign-financial
+  linkages, commodity-producer <-> oil-price), **jump-diffusion intensity or copula models** are
+  needed; CIR++ captures the direction and the first-order size but under-reports tail WWR.
 - **Monthly margining.** The CSA is applied on the monthly grid with a `MPOR`-shifted value. Real
   daily margining would reduce exposure further.
 - **One counterparty, one netting set.** No CCP, no multi-counterparty aggregation.

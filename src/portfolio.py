@@ -23,7 +23,8 @@ import pandas as pd
 
 from src import config
 from src.config import CRORE, MPOR_YEARS, SimulationConfig
-from src.credit_model import CIRParams, cva_cir, pathwise_survival_cir
+from src.credit_model import (CIRParams, brigo_mercurio_positivity, cir_params_for_rating, cva_cir,
+                                feller_condition, pathwise_survival_cir)
 from src.cva import cs01, cva_independent, cva_wrong_way, hazard_rate
 from src.exposure import (collateral_balance, effective_epe, epe, exposure_collateralised, profile)
 from src.revalue import (fx_forward_values_on_grid, stochastic_discount, swap_values_on_grid)
@@ -127,6 +128,39 @@ def cir_curve_for_cp(sim: dict, E_main: np.ndarray, D_main: np.ndarray, times_ma
         S_full, _ = pathwise_survival_cir(t_full, z_rate, cir_rho, lam)
         out[rho_] = cva_cir(E_main, D_main, times_main, S_full[:, main_idx], lgd)
     return out
+
+
+def cir_params_table(counterparties: pd.DataFrame, times: np.ndarray) -> pd.DataFrame:
+    """Report (kappa, theta, sigma_l, y0, Feller 2*k*theta - sigma_l^2, min phi over the grid)
+    per counterparty, using the rating-class defaults. Shows what the engine is actually using."""
+    rows = []
+    for _, row in counterparties.iterrows():
+        lam_i = float(row["credit_spread_bp"]) / 10_000.0 / (1.0 - float(row["recovery"]))
+        cir = cir_params_for_rating(row["rating"], lam_i)
+        feller_ok, feller_val = feller_condition(cir.kappa, cir.theta, cir.sigma_l)
+        bm_ok, min_phi, _ = brigo_mercurio_positivity(times, cir.y0, cir.kappa, cir.theta,
+                                                       cir.sigma_l, lam_i)
+        rows.append({"cp_id": row["cp_id"], "name": row["name"], "rating": row["rating"],
+                     "lambda": lam_i, "kappa": cir.kappa, "theta": cir.theta,
+                     "sigma_l": cir.sigma_l, "y0": cir.y0,
+                     "feller_value": feller_val, "feller_ok": feller_ok,
+                     "min_phi": min_phi, "bm_positivity_ok": bm_ok})
+    return pd.DataFrame(rows).set_index("cp_id")
+
+
+def cir_rating_class_summary(counterparties: pd.DataFrame, times: np.ndarray) -> pd.DataFrame:
+    """One row per rating (AAA..B..): the shared CIR params plus Feller and the worst min phi."""
+    full = cir_params_table(counterparties, times)
+    agg = full.groupby("rating").agg(
+        n_cps=("name", "count"),
+        lambda_min=("lambda", "min"), lambda_max=("lambda", "max"),
+        kappa=("kappa", "first"), theta_min=("theta", "min"), theta_max=("theta", "max"),
+        sigma_l=("sigma_l", "first"),
+        feller_value_min=("feller_value", "min"),
+        feller_ok=("feller_ok", "all"),
+        min_phi=("min_phi", "min"), bm_positivity_ok=("bm_positivity_ok", "all"),
+    )
+    return agg.sort_index()
 
 
 def run_bank_book(book: dict[str, pd.DataFrame], cfg: SimulationConfig, *,

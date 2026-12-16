@@ -372,6 +372,49 @@ def swap_notional_to_offset_delta(ir_delta_rupees_per_bp: float, par_rate: float
             "direction": "pay-fixed" if notional >= 0 else "receive-fixed"}
 
 
+def bucketed_hedge(ir_delta: pd.DataFrame, curve, par_rates: dict[float, float] | None = None,
+                   freq: int = 2) -> pd.DataFrame:
+    """One pay-fixed INR swap per tenor bucket that offsets the aggregate CVA IR delta at that tenor.
+
+    ir_delta has one column per bucket (e.g. '1y', '2y', '5y', '10y') plus 'parallel' and
+    'sum_buckets'. We sum across counterparties to get the book-level delta per bucket (rupees per
+    1 bp), then size a pay-fixed swap whose own 1 bp sensitivity (annuity x 1e-4 x N) cancels it:
+
+        N_T = delta_T / (annuity(T) * 1e-4)
+
+    `curve` is the live Hull-White market curve (anything with `.P(t)`). Par rates default to
+    curve-implied par swap rates per bucket (freq = 2 means semi-annual INR convention).
+
+    Returns a DataFrame indexed by tenor with columns: delta_rupees_per_bp, annuity_per_unit,
+    par_rate, notional (rupees), notional_cr, direction. Sign convention: positive notional is
+    pay-fixed, negative is receive-fixed.
+    """
+    tenor_cols = [c for c in ir_delta.columns if c not in ("parallel", "sum_buckets")]
+    book_delta = ir_delta[tenor_cols].sum(axis=0)       # one row: Series indexed by tenor label
+    rows = []
+    for col in tenor_cols:
+        T = float(col.rstrip("y"))                       # '5y' -> 5.0
+        n_pay = int(round(T * freq))
+        tau = 1.0 / freq
+        dfs = np.array([float(curve.P(k * tau)) for k in range(1, n_pay + 1)])
+        annuity_unit = tau * float(dfs.sum())
+        # Par rate from the curve: (1 - P(T)) / annuity ; or user-supplied.
+        if par_rates and T in par_rates:
+            par = float(par_rates[T])
+        else:
+            par = float((1.0 - curve.P(T)) / annuity_unit) if annuity_unit > 0 else float("nan")
+        delta_T = float(book_delta[col])
+        notional = delta_T / (1e-4 * annuity_unit) if annuity_unit > 0 else float("nan")
+        rows.append({"tenor_y": T, "delta_rupees_per_bp": delta_T,
+                     "annuity_per_unit": annuity_unit, "par_rate": par,
+                     "notional_rupees": notional, "notional_cr": notional / CRORE,
+                     "direction": "pay-fixed" if notional >= 0 else "receive-fixed"})
+    df = pd.DataFrame(rows).set_index("tenor_y")
+    df.attrs["parallel_delta_rupees_per_bp"] = float(ir_delta["parallel"].sum())
+    df.attrs["sum_buckets_delta_rupees_per_bp"] = float(df["delta_rupees_per_bp"].sum())
+    return df
+
+
 def hedge_views(per_cp: pd.DataFrame, ba: dict[str, Any], ir_delta: pd.DataFrame,
                 top_n: int = 5) -> dict[str, pd.DataFrame]:
     """Two hedge recommendations side by side.

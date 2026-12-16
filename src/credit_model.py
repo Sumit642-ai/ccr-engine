@@ -31,6 +31,21 @@ import numpy as np
 
 
 # ---------------------------------------------------------------- parameters
+# Illustrative CIR vols by rating: riskier credits get a wider intensity vol (closer to 60%/y
+# normalised), stronger ones a tighter one. All kappas equal so the correlation story is clean.
+RATING_SIGMA_L: dict[str, float] = {"AAA": 0.06, "AA": 0.07, "A": 0.08, "BBB": 0.10, "BB": 0.14, "B": 0.18}
+
+
+def cir_params_for_rating(rating: str, lam: float, kappa: float = 0.5) -> "CIRParams":
+    """Default CIRParams for a given rating, with theta = y0 = lam (so phi(0) = 0, Brigo-Mercurio holds).
+
+    sigma_l widens with credit risk from RATING_SIGMA_L. Change this table once if the user wants a
+    different global vol story; the returned object is the single source of truth.
+    """
+    sl = RATING_SIGMA_L.get(str(rating).upper(), 0.10)
+    return CIRParams(kappa=kappa, theta=lam, sigma_l=sl, y0=lam, rho=0.0)
+
+
 @dataclass(frozen=True)
 class CIRParams:
     """Illustrative CIR++ parameters (NOT calibrated to real data).
@@ -100,6 +115,70 @@ def cir_shift(times: np.ndarray, y0: float, kappa: float, theta: float, sigma_l:
     """
     t = np.asarray(times, dtype=float)
     return lam * t + np.log(cir_survival(t, y0, kappa, theta, sigma_l))
+
+
+def cir_phi(times: np.ndarray, y0: float, kappa: float, theta: float, sigma_l: float,
+            lam: float) -> np.ndarray:
+    """Deterministic shift phi(t) = dPhi/dt = lam + d/dt ln P_CIR(0, t; y0).
+
+    Analytic (Brigo-Mercurio): the instantaneous forward "rate" of P_CIR is f_CIR(0, t) =
+    -d/dt ln P_CIR, so phi(t) = lam - f_CIR(0, t). For lambda(t) = y(t) + phi(t) to stay
+    non-negative in expectation along with y >= 0 under full truncation, the condition
+        f_CIR(0, t; y0) <= lam                                 for all t
+    must hold on the grid (Brigo-Mercurio 2006 Prop. 3.9.6 analogue). With y0 = theta = lam,
+    f_CIR(0) = lam and f_CIR is decreasing by Jensen, so phi(t) >= 0 throughout; if y0 > lam,
+    phi starts negative and the shift has to be rechosen.
+
+    Computed analytically from cir_survival via a tight finite difference (no runtime cost).
+    """
+    t = np.asarray(times, dtype=float)
+    # Analytic d/dt ln P_CIR = -y0 * B'(t) + (2 k theta / sl^2) * d/dt ln (A-arg); easier and just as
+    # accurate to use a central difference on ln P_CIR with a tiny step - phi is smooth.
+    h = max(1e-6, 1e-4 * (t.max() if t.size and t.max() > 0 else 1.0))
+    lnP_plus = np.log(cir_survival(t + h, y0, kappa, theta, sigma_l))
+    lnP_minus = np.log(cir_survival(np.maximum(t - h, 0.0), y0, kappa, theta, sigma_l))
+    dln_dt = (lnP_plus - lnP_minus) / (2.0 * h)
+    # At t = 0 the backward step is clipped, so the forward difference is biased by h. Patch t=0
+    # with the analytic limit d/dt ln P_CIR |_{t=0} = -y0.
+    dln_dt = np.where(t <= 0.0, -y0, dln_dt)
+    return lam + dln_dt
+
+
+def brigo_mercurio_positivity(times: np.ndarray, y0: float, kappa: float, theta: float,
+                               sigma_l: float, lam: float, tol: float = -1e-9
+                               ) -> tuple[bool, float, np.ndarray]:
+    """Check phi(t) >= 0 on the supplied grid (Brigo-Mercurio condition for lambda >= 0).
+
+    Returns (ok, min_phi, phi_array). `ok` is True when min_phi >= tol (allowing a small
+    numerical slack). Combine with Feller: Feller says y > 0; this says phi >= 0; together,
+    lambda = y + phi >= 0 everywhere, with y >= 0 guaranteed by full-truncation Euler even
+    when Feller fails.
+    """
+    phi = cir_phi(np.asarray(times, dtype=float), y0, kappa, theta, sigma_l, lam)
+    mn = float(np.min(phi))
+    return bool(mn >= tol), mn, phi
+
+
+def adjust_params_for_positivity(y0: float, kappa: float, theta: float, sigma_l: float,
+                                  lam: float, times: np.ndarray) -> tuple[float, float, float, float]:
+    """If Brigo-Mercurio phi >= 0 fails for the given CIR parameters, shrink y0 (and theta if
+    needed) toward lam so that phi stays non-negative.
+
+    The usual culprit is y0 > lam: then phi(0) = lam - y0 < 0. Setting y0 = lam keeps phi(0) = 0
+    and - with sigma_l > 0 - phi(t) > 0 for t > 0. If theta exceeds lam far enough that the
+    long-run forward of P_CIR drifts above lam, we also pin theta = lam.
+
+    Returns an adjusted (kappa, theta, sigma_l, y0). Idempotent when the condition already holds.
+    """
+    ok, _, _ = brigo_mercurio_positivity(times, y0, kappa, theta, sigma_l, lam)
+    if ok:
+        return kappa, theta, sigma_l, y0
+    y0_new = min(y0, lam)
+    ok, _, _ = brigo_mercurio_positivity(times, y0_new, kappa, theta, sigma_l, lam)
+    if ok:
+        return kappa, theta, sigma_l, y0_new
+    theta_new = min(theta, lam)
+    return kappa, theta_new, sigma_l, min(y0_new, lam)
 
 
 # ---------------------------------------------------------------- simulation of y
