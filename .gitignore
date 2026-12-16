@@ -21,7 +21,7 @@ scratchpad/
 
 # Raw market-data CSVs stay local; the committed JSON lets the app run from a clone.
 data/*.csv
-data/demo/
+data/demo/*
 # Keep the fabricated development curves available so tests + the compare script run on a clone.
 !data/demo/inr_curve_sample.json
 !data/demo/ccil_nss_sample.json

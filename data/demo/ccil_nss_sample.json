@@ -1,0 +1,12 @@
+{
+  "date": "2026-12-15",
+  "beta0": 5.75,
+  "beta1": -0.307,
+  "beta2": 0.00135,
+  "beta3": 2.38,
+  "tau1": 0.2164,
+  "tau2": 8.983,
+  "source": "DEMO - derived by fitting NSS to a plausible made-up INR curve; replace with a real data/ccil_nss_YYYYMMDD.json from CCIL's ZCYC Parameters page.",
+  "units": "percent",
+  "compounding": "continuous"
+}
