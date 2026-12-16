@@ -6,7 +6,7 @@ import pandas as pd
 import pytest
 
 from src.config import CRORE
-from src.cva_capital import (ALPHA, DS_BA_FULL, M_CAP, RHO_BA, RW_BA_CVA, SECTOR_TO_MAR50,
+from src.cva_capital import (ALPHA, DS_BA_CVA, M_CAP, RHO_BA, RW_BA_CVA, SECTOR_TO_MAR50,
                              ba_cva_reduced, discount_factor, rw_ba_cva, sa_cva_capital,
                              sacva_cs_capital, sacva_fx_capital, sacva_ir_capital, scva_counterparty)
 
@@ -63,24 +63,27 @@ def test_ba_cva_reduced_two_counterparty_hand_calc() -> None:
     expected_k = np.sqrt((RHO_BA * (s1 + s2))**2 + (1 - RHO_BA**2) * (s1**2 + s2**2))
     assert out["K_reduced"] == pytest.approx(expected_k, rel=1e-9)
     assert out["scva"].loc["CP1", "SCVA_cr"] == pytest.approx(s1 / CRORE, rel=1e-9)
-    assert out["K_full_if_DS"] == pytest.approx(DS_BA_FULL * expected_k, rel=1e-9)
+    assert out["K_BA_CVA"] == pytest.approx(DS_BA_CVA * expected_k, rel=1e-9)
+    assert DS_BA_CVA == 0.65                                 # MAR50.14
 
 
 def test_ba_cva_capital_is_non_negative_on_empty_input() -> None:
     per_cp = pd.DataFrame(columns=["name", "sector", "rating"])
     out = ba_cva_reduced(per_cp, {})
     assert out["K_reduced"] == 0
-    assert out["K_full_if_DS"] == 0
+    assert out["K_BA_CVA"] == 0
 
 
 def test_ba_cva_single_counterparty_simplifies_to_rw_times_inner() -> None:
-    """With one CP, K_reduced should simplify: inside sqrt we get (rho*S)^2 + (1-rho^2)*S^2 = S^2, so K = S."""
+    """With one CP, K_reduced should simplify: inside sqrt we get (rho*S)^2 + (1-rho^2)*S^2 = S^2, so K = S.
+    Capital = DS * K_reduced = 0.65 * S."""
     per_cp = pd.DataFrame({"name": ["Solo"], "sector": ["large corporate"], "rating": ["A"]},
                           index=pd.Index(["X"], name="cp_id"))
     ns_map = {"X": [{"M": 4.0, "EAD": 50 * CRORE}]}
     out = ba_cva_reduced(per_cp, ns_map)
     s = (1/ALPHA) * 0.03 * 4.0 * 50 * CRORE * discount_factor(4.0)
     assert out["K_reduced"] == pytest.approx(s, rel=1e-9)
+    assert out["K_BA_CVA"] == pytest.approx(DS_BA_CVA * s, rel=1e-9)
 
 
 # ---------------------------------------------------------- SA-CVA

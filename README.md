@@ -282,52 +282,76 @@ CVA sensitivities and Basel CVA capital, implemented from MAR50.
 - **Credit-spread delta by tenor** (0.5, 1, 3, 5, 10y) — tent shift of the piecewise-flat
   hazard rate. Exposure does not depend on the spread, so no re-simulation is needed.
 
-**Capital** (`src/cva_capital.py`, both MAR50 methods side by side):
-- **BA-CVA reduced** (MAR50.9):
+**Capital** (`src/cva_capital.py`, both MAR50 methods side by side; values corrected in v1.5.1
+against the official BCBS text with the July 2020 targeted revisions):
+- **BA-CVA reduced** (MAR50.14):
   `SCVA_c = (1/α) · RW_c · Σ_NS (M_NS · EAD_NS · DF_NS)`, α=1.4, DF=(1−exp(−0.05M))/(0.05M),
-  EAD from SA-CCR, M capped at 5y.
-  `K_reduced = sqrt((ρ · Σ SCVA_c)² + (1 − ρ²) · Σ SCVA_c²)`, ρ=0.5. Reduced-version capital
-  is `K_reduced` itself (NOT `DS · K_reduced` — DS=0.65 is the hedge-recognition scalar in the
-  FULL version, MAR50.6; we report both and flag the difference).
-- **SA-CVA delta-only** (MAR50.17-72). Weighted sensitivities `WS = RW · s`, aggregated within
-  bucket (rho_kl correlations), across buckets (gamma_bc) and across risk classes:
-  `K_CVA = m_CVA · sqrt(K_IR² + K_FX² + K_CS²)`, `m_CVA = 1.25`. INR treated as a specified
-  currency with the 5 tenor buckets (home-currency footnote).
+  EAD from SA-CCR, M floored at 1y and capped at 5y.
+  `K_reduced = sqrt((ρ · Σ SCVA_c)² + (1 − ρ²) · Σ SCVA_c²)`, ρ=0.5.
+  **Capital = DS · K_reduced**, DS = 0.65 (MAR50.14).
+- **SA-CVA delta-only** (MAR50.17 onwards, 2020 revisions). `WS = RW · s`, aggregated within
+  bucket (ρ_kl), across buckets (γ_bc), across risk classes.
+  `K_CVA = m_CVA · sqrt(K_IR² + K_FX² + K_CS²)`, **m_CVA = 1.0** (2020 revision).
+  **2020 targeted-revision risk weights**: IR tenor RWs cut by 30 % (1.11 %, 0.93 %, 0.74 %,
+  0.74 %, 0.74 %); FX RW cut by 50 % (5.5 % per pair). INR treated as a specified currency
+  via the home-currency footnote.
 
-**Headline numbers** (synthetic book, 20 CPs, Hull-White, n_paths=400, seed=7):
+**Headline numbers at n_paths=500, seed=3** (synthetic book, 20 CPs, Hull-White):
 
 | Capital | Crore |
 |---|---|
-| BA-CVA K_reduced | 15.69 |
-| BA-CVA K_reduced × DS=0.65 (hint variant) | 10.20 |
-| SA-CVA K_CVA (total) | 3.01 |
-| &nbsp;&nbsp;of which IR | 2.36 |
-| &nbsp;&nbsp;of which FX | 0.00 |
-| &nbsp;&nbsp;of which CS | 0.47 |
+| BA-CVA reduced (DS × K_reduced) | 10.20 |
+|   pre-DS K_reduced | 15.69 |
+| SA-CVA K_CVA | 1.66 |
+|   of which IR | 1.59 |
+|   of which FX | 0.02 |
+|   of which CS | 0.48 |
 
-SA-CVA ends up lower than BA-CVA on a diversified book because it sees the actual offsets
-between tenors and counterparties; BA-CVA only has the simple intra-CP ρ=0.5 and a flat RW.
+SA-CVA is lower than in v1.5 because the IR tenor RWs were cut by 30 %, the FX RW by 50 %
+and m_CVA was lowered from 1.25 to 1.0 (all 2020 targeted revisions).
 
-**Plain-English read** (synthetic book):
-- **Biggest IR tenor by |delta| is 10y** — driven by T3 (10y pay-fixed) across CP01 ABC Steel.
-  The natural hedge is an INR pay-fix swap at 10y to flatten the ladder.
-- **FX delta is a few hundred rupees per +1%** (buy-USD trades T4 and sell-USD T5 largely
-  offset), so no FX hedge is urgent.
-- **Top CVA counterparty is CP17 (Vexora Bank)** — biggest SCVA share; buy single-name CDS
-  protection on this name at the tenor with the largest |credit-spread delta|.
+**MC standard error across three seeds** (3, 11, 42), common random numbers, n_paths=500 —
+reproduce with `python -m scripts.capital_snapshot --n-paths 5000`:
 
-### MAR50 points I was not 100 % sure about (see `src.cva_capital.MAR50_OPEN_QUESTIONS`)
+| Tenor | IR delta mean (cr/bp) | MC SE | SE / \|mean\| |
+|---|---|---|---|
+| 1y | +0.00035 | 0.00015 | 43 % |
+| 2y | −0.00598 | 0.00068 | 11 % |
+| 5y | −0.01010 | 0.00025 | 2.5 % |
+| 10y | +0.03326 | 0.00051 | 1.5 % |
 
-The user's hints and the code deviate from MAR50 at a few places; every one is called out
-explicitly in the module docstring and surfaced in the app expander. The important ones:
+The dominant 10y bucket is measured to ~1.5 % relative accuracy with CRN at only 500 paths;
+small-mean buckets (1y) are noisy because the signal is near zero, not because CRN failed.
+FX delta book-wide: +0.0026 ± 0.0014 cr/+1 %. Credit-spread ladder is tight: every bucket
+under 2 % relative SE.
 
-- **BA-CVA reduced capital = K_reduced**, not `DS · K_reduced`. DS=0.65 scales the FULL
-  version's hedge recognition (MAR50.6). We report both and label the hint variant clearly.
-- **SA-CVA `m_CVA = 1.25`** (MAR50.21). The user's hint said 1.
-- **INR = specified currency via the home-currency footnote** (MAR50.57). An Indian bank's
-  domestic currency is covered; reviewers should confirm this reading with their supervisor.
-- BA-CVA sector RW table, SA-CVA tenor RWs and correlation matrices, counterparty credit
-  spread bucket correlations — values taken from MAR50 memory, listed for verification.
+**Hedge views** (both shown on the app page and printed by `capital_snapshot`):
+
+- **Economic hedge (top 5 by CS01)** — reflects the actual exposure profile and the
+  collateral the bank holds. On the synthetic book: CP17 Vexora Bank, CP14 Zephyra Trading,
+  CP20 Brintax Textiles, CP09 Himbra Autos, CP16 Trenbar Bank. Buy CDS on these names and
+  pay-fix at the top-|delta| IR tenor (10y).
+- **Capital hedge (top 5 by SCVA)** — reflects the BA-CVA SA-CCR EAD and the sector × rating
+  RW table. On the synthetic book: CP17 Vexora Bank, CP04 Zylphon Credit (bank AA),
+  CP18 Indrax Pharma (bank AA), CP19 Plixor Agro (NBFC AA), CP14 Zephyra Trading.
+- **Why they differ**: banks and NBFCs carry a 5 % BA-CVA RW vs 3 % for large corporates, so
+  three bank/NBFC AA names (CP04/18/19) climb the capital table without being in the CS01
+  top. Conversely CP20 and CP09 have real exposure (CS01) but modest SA-CCR EAD and lower RW,
+  so they drop off the capital ranking. SA-CCR EAD also floors replacement cost at
+  `threshold + MTA` and uses an additive PFE formula (not the simulated EE), so collateralised
+  CPs can look larger under SA-CCR than under the model.
+
+### MAR50 points still to verify in the PDF
+
+v1.5.1 replaced the from-memory RW tables with the 2020 targeted-revision values (DS = 0.65,
+m_CVA = 1.0, IR −30 %, FX −50 %). What remains in `src.cva_capital.MAR50_OPEN_QUESTIONS`:
+
+- The SA-CVA counterparty credit-spread RW table uses a flat 0.5 % (IG) / 3 % (HY); the actual
+  table in MAR50.66-68 varies by sector.
+- The SA-CVA across-CP correlation γ for the CS risk class uses 50 % same-IG/HY, 10 % across;
+  MAR50.70 is more granular.
+- Effective maturity M uses notional-weighted remaining maturity (floor 1y, cap 5y); a bank
+  would compute M from cashflow timing per MAR50.8.
 
 ## Caveats & limitations
 

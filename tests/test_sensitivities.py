@@ -85,6 +85,26 @@ def test_fx_delta_sign_matches_buy_usd_forward() -> None:
     assert s.loc["CP_T"] > 0
 
 
+def test_fx_delta_single_buy_usd_forward_matches_expected_scale() -> None:
+    """A standalone buy-USD forward has FX delta ~ LGD * N_usd * spot * 1% * PD_sum * disc.
+
+    Concretely: N_usd=10M, spot~85, bump=1%, 1y, LGD=0.6, spread=250bp -> lambda~0.0417,
+    PD(1y)~0.0408, disc~0.95. Expected around (0.6 * 8.5e6 * 0.0408 * 0.95) ~ 200k rupees.
+    Checks the pipeline: the strike stays fixed under the spot bump; only FX paths rescale.
+    """
+    cfg = _cfg(1500)
+    draws = draw_common_shocks(cfg)
+    cps = {"X": {"name": "X", "sector": "bank", "rating": "A",
+                 "trades": {"F": {"type": "FXFWD", "notional_usd": 10e6, "strike": 86.0,
+                                   "maturity": 1.0, "buy_usd": True}},
+                 "csa": {"kind": "none", "threshold": 1e15, "mta": 1e15, "mpor_days": 10},
+                 "spread": 0.025, "lgd": 0.6, "recovery": 0.4}}
+    s = fx_delta(cps, cfg, draws)
+    val = float(s.loc["X"])
+    # Loose band: between 50k and 600k rupees (order-of-magnitude check).
+    assert 50_000 < val < 600_000, f"FX delta {val:,.0f} out of plausible band"
+
+
 def test_credit_spread_delta_is_positive_at_every_tenor() -> None:
     """Widening the hazard at any tenor can only RAISE CVA (more default probability).
     For a book with non-zero exposure at every tenor we actually expect every bucket > 0."""

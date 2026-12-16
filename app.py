@@ -426,8 +426,8 @@ if page == "CVA risk & capital":
         from dataclasses import replace
         from src.sensitivities import (cps_from_book, draw_common_shocks, ir_delta_per_tenor,
                                         fx_delta, credit_spread_delta_per_tenor)
-        from src.cva_capital import (ba_cva_reduced, capital_summary, sa_cva_capital,
-                                      MAR50_OPEN_QUESTIONS)
+        from src.cva_capital import (ba_cva_reduced, capital_summary, hedge_views,
+                                      sa_cva_capital, MAR50_OPEN_QUESTIONS)
         from src.portfolio import run_bank_book
         cfg_cap = replace(SimulationConfig(), rate_model=rate_model_pick, n_paths=cfg_cap_n, seed=7)
         book_result = run_bank_book(BOOK, cfg_cap, use_collateral=True, beta=0.0,
@@ -486,22 +486,42 @@ if page == "CVA risk & capital":
                                       "SCVA_cr": "{:,.4f}", "share": "{:.1%}"}),
                  use_container_width=True, height=360)
 
-    # --- Plain-English read --------------------------------------------------------------
-    top_cp = scva["SCVA_cr"].idxmax() if len(scva) else None
+    # --- Hedge views: economic vs capital -----------------------------------------------
+    st.subheader("Hedge views: economic vs capital")
+    hv = hedge_views(per_cp, ba, ir_df, top_n=5)
     top_tenor = ladder.abs().idxmax() if len(ladder) else None
     top_cs_tenor = cs_book.abs().idxmax() if len(cs_book) else None
-    with st.expander("Plain-English read: which hedge to buy"):
-        st.markdown(f"""
-- **Biggest IR tenor by |delta|: {top_tenor}.** A pay-fixed book is in the money when rates rise,
-  so you'd buy an INR PAY-FIX swap at that tenor to flatten the IR delta ladder.
-- **FX delta: {fx_s.sum() / CRORE:+.4f} cr per +1%.** Hedge with the corresponding leg of a
-  USD/INR forward (sell USD if the delta is positive).
-- **Top CVA counterparty: {top_cp}** - biggest CDS protection need; buy CDS on this name at the
-  tenor with the largest |credit spread delta| ({top_cs_tenor}).
-- **BA-CVA vs SA-CVA.** BA-CVA is formulaic (RW x M x EAD x DF) and ignores correlations across
-  risk factors except the simple intra-CP rho = 0.5. SA-CVA weights the ACTUAL sensitivities,
-  so when rates and FX pull in opposite directions on different trades, SA-CVA sees the
-  offset and BA-CVA does not - SA-CVA is usually lower on diversified books.
+    c_eco, c_cap = st.columns(2)
+    with c_eco:
+        st.markdown("**Economic hedge (top 5 by CS01)**")
+        st.caption("Reflects actual exposure profile and collateral - buy CDS on these names.")
+        st.dataframe(hv["economic"].style.format({"cva_cr": "{:+.4f}", "cs01_rupees_per_bp": "{:+,.0f}",
+                                                    "saccr_ead_cr": "{:.3f}"}),
+                     use_container_width=True, height=240)
+        st.markdown(f"**Top IR tenor by |delta|: {top_tenor}**  (pay-fix INR swap there flattens the ladder).")
+    with c_cap:
+        st.markdown("**Capital hedge (top 5 by SCVA)**")
+        st.caption("Reflects BA-CVA SA-CCR EAD and sector RW - what moves the capital charge most.")
+        st.dataframe(hv["capital"].style.format({"RW": "{:.2%}", "sum_M_EAD_DF_cr": "{:.3f}",
+                                                   "SCVA_cr": "{:.4f}"}),
+                     use_container_width=True, height=240)
+
+    with st.expander("Why the two views differ"):
+        st.markdown("""
+- **CS01** is sensitive to the actual EE profile (and so to variation margin, which caps exposure).
+- **SCVA** uses **SA-CCR EAD**, which in the unmargined case floors replacement cost at
+  `threshold + MTA` and gives the full `1.4 * (RC + PFE)` multiplier. Margined SA-CCR EAD also
+  tends to be larger than a well-calibrated model EE because SA-CCR's PFE is an additive formula
+  from notionals and supervisory factors, not a simulation.
+- **SCVA** also carries the **sector x rating RW** (5% financials IG, up to 12% for HY), which
+  swings capital by 4x; CS01 does not see RW at all.
+- Simple English: the counterparty that costs most **CVA today** is not necessarily the one that
+  costs most **BA-CVA capital** - a high-rated, heavily collateralised CP with large notionals
+  can top the capital table while a mid-grade CP with low collateral and smaller notionals tops
+  the CS01 table.
+- **BA-CVA vs SA-CVA**: BA-CVA is formulaic and ignores most offsets (only the simple intra-CP
+  rho = 0.5); SA-CVA weights the ACTUAL sensitivities so IR/FX/credit offsets across trades
+  show up. SA-CVA is usually lower on diversified books.
         """.strip())
 
     with st.expander("MAR50 points I was not 100% sure about"):
