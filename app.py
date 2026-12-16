@@ -18,13 +18,28 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from src import config
-from src.config import CRORE, PLACEHOLDER
-from src.engine import WWR_GRID, compute_metrics, run_simulation
+from src.book import BOOK_DIR, csa_for, load_book, trades_dict_for
+from src.config import CRORE, PLACEHOLDER, SimulationConfig
+from src.engine import WWR_GRID, _patched_trades, compute_metrics, run_simulation, run_simulation_for_trades
+from src.portfolio import by_rating, by_sector, run_bank_book, top_cva_contributors
 
 # ---------------------------------------------------------------- page config
 st.set_page_config(page_title="CCR Engine: ABC Steel", layout="wide",
                    initial_sidebar_state="expanded")
 JSON_PATH = Path(__file__).parent / "data" / "calibrated_params.json"
+
+
+# ---------------------------------------------------------------- book (optional)
+@st.cache_data(show_spinner=False)
+def _load_book_safe():
+    """Return the committed synthetic book (counterparties / csas / trades), or None if missing."""
+    try:
+        return load_book(BOOK_DIR)
+    except FileNotFoundError:
+        return None
+
+
+BOOK = _load_book_safe()
 
 
 # ---------------------------------------------------------------- defaults
@@ -56,18 +71,41 @@ def cached_simulation(scenario: str, r0: float, a: float, b: float, sigma: float
                           rate_model=rate_model)
 
 
+@st.cache_resource(show_spinner="Running the whole bank book ...")
+def cached_bank_book(n_paths: int, seed: int, rate_model: str, beta: float) -> dict:
+    """Run the full multi-CP engine once per (n_paths, seed, rate_model, beta); cached across sessions."""
+    if BOOK is None:
+        return None
+    from dataclasses import replace
+    cfg = replace(SimulationConfig(), rate_model=rate_model, n_paths=n_paths, seed=seed)
+    return run_bank_book(BOOK, cfg, beta=beta, verbose=False)
+
+
+@st.cache_resource(show_spinner="Simulating paths for the selected counterparty ...")
+def cached_simulation_for_cp(cp_id: str, r0: float, a: float, b: float, sigma: float, spot: float,
+                             sigma_fx: float, r_usd: float, rho: float, n_paths: int, seed: int,
+                             rate_model: str) -> dict:
+    """Simulate + revalue the trades of ONE counterparty from the book (not the config.TRADES set)."""
+    trades = trades_dict_for(cp_id, BOOK["trades"])
+    return run_simulation_for_trades(trades, r0, a, b, sigma, spot, sigma_fx, r_usd, rho,
+                                     n_paths, seed, rate_model=rate_model)
+
+
 @st.cache_data(show_spinner="Computing exposure, CVA and SA-CCR ...")
 def cached_metrics(scenario: str, r0: float, a: float, b: float, sigma: float, spot: float,
                    sigma_fx: float, r_usd: float, rho: float, n_paths: int, seed: int,
                    rate_model: str, use_collateral: bool, threshold_cr: float, mta_cr: float,
-                   mpor_bd: int, credit_bp: float, lgd: float, beta: float) -> dict:
+                   mpor_bd: int, credit_bp: float, lgd: float, beta: float,
+                   cp_id: str | None = None) -> dict:
     """Simulation (cached) + metrics (cheap). The sim is reused across credit-only changes.
 
-    Sidebar defaults match this function's defaults so the FIRST landing page call hits the same cache
-    key: the cold-start computation then stays warm for every subsequent visitor to this deploy
-    (Streamlit Cloud shares the cache across sessions within one process).
+    cp_id = None means the original single-CP ABC Steel pipeline (goes through build_trades).
+    A specific cp_id uses that counterparty's trades from the book instead.
     """
-    sim = cached_simulation(scenario, r0, a, b, sigma, spot, sigma_fx, r_usd, rho, n_paths, seed, rate_model)
+    if cp_id is None:
+        sim = cached_simulation(scenario, r0, a, b, sigma, spot, sigma_fx, r_usd, rho, n_paths, seed, rate_model)
+    else:
+        sim = cached_simulation_for_cp(cp_id, r0, a, b, sigma, spot, sigma_fx, r_usd, rho, n_paths, seed, rate_model)
     return compute_metrics(sim, use_collateral=use_collateral, threshold=threshold_cr * CRORE, mta=mta_cr * CRORE,
                            mpor_bd=mpor_bd, credit_spread=credit_bp / 1e4, lgd=lgd, beta=beta)
 
@@ -86,9 +124,27 @@ with st.sidebar:
     st.caption(f"Defaults: **{DEFAULTS['source']}**"
                + (f" ({DEFAULTS.get('calibration_date', '?')})" if DEFAULTS["source"] == "calibrated" else ""))
 
-    st.subheader("Book")
+    page = st.radio("Page", ["Single counterparty", "Bank book"], key="page",
+                    help="Single CP: drill into one counterparty's exposure and CVA. "
+                         "Bank book: 20 CPs / ~300 trades in aggregate (SYNTHETIC book).")
+
+    if BOOK is not None:
+        cp_options = ["ABC Steel (original)"] + [
+            f"{row['cp_id']} - {row['name']} ({row['sector']}, {row['rating']})"
+            for _, row in BOOK["counterparties"].iterrows() if row["cp_id"] != "CP01"
+        ]
+    else:
+        cp_options = ["ABC Steel (original)"]
+    cp_pick = st.selectbox("Counterparty", cp_options, key="cp_pick",
+                           help="Pick a counterparty from the synthetic book, or stick with the original "
+                                "ABC Steel book that the engine shipped with.")
+    cp_id_sel = None if cp_pick.startswith("ABC Steel (original)") else cp_pick.split(" - ")[0]
+
+    st.subheader("Book scenario")
     scenario = st.radio("Scenario", ["at_market", "legacy_7pct_book"], key="scenario",
-                        help="at_market: fixed rates = today's par rate + spread. legacy: original 7-7.3%.")
+                        help="at_market: fixed rates = today's par rate + spread. legacy: original 7-7.3%. "
+                             "Only used for the ABC Steel book; the synthetic book has its own rates.",
+                        disabled=cp_id_sel is not None)
 
     st.subheader("Rate model")
     rate_model = st.radio("Short-rate model", ["hull_white", "vasicek"], index=0, key="rate_model",
@@ -97,9 +153,20 @@ with st.sidebar:
                                "(does NOT match the curve; shown for comparison).")
 
     st.subheader("CSA")
+    # Preload the selected CP's CSA so the inputs auto-match the book.
+    if cp_id_sel is not None and BOOK is not None:
+        csa_book = csa_for(cp_id_sel, BOOK["csas"])
+        csa_default = (csa_book["threshold"] / CRORE if np.isfinite(csa_book["threshold"] / CRORE) else 1e6,
+                       csa_book["mta"] / CRORE if np.isfinite(csa_book["mta"] / CRORE) else 1e6,
+                       int(csa_book["mpor_days"]))
+        if "cp_pick_last" not in st.session_state or st.session_state["cp_pick_last"] != cp_pick:
+            # The user just switched CP: reset CSA widgets to the new CP's CSA.
+            for k, v in zip(("threshold_cr", "mta_cr", "mpor_bd"), csa_default):
+                st.session_state[k] = min(v, 1000.0) if k != "mpor_bd" else v
+            st.session_state["cp_pick_last"] = cp_pick
     use_collateral = st.checkbox("Collateral on", value=True, key="use_collateral")
-    threshold_cr = st.number_input("Threshold (cr)", 0.0, 100.0, 5.0, 0.5, key="threshold_cr")
-    mta_cr = st.number_input("MTA (cr)", 0.0, 20.0, 1.0, 0.25, key="mta_cr")
+    threshold_cr = st.number_input("Threshold (cr)", 0.0, 1000.0, 5.0, 0.5, key="threshold_cr")
+    mta_cr = st.number_input("MTA (cr)", 0.0, 1000.0, 1.0, 0.25, key="mta_cr")
     mpor_bd = st.number_input("MPOR (business days)", 1, 60, 10, 1, key="mpor_bd")
 
     st.subheader("Credit")
@@ -122,22 +189,90 @@ with st.sidebar:
 
 # ---------------------------------------------------------------- compute
 params = {k: DEFAULTS.get(k, PLACEHOLDER[k]) for k in ("r0", "a", "b", "sigma", "spot", "sigma_fx", "rho")}
+
+
+# =========================================================================================
+# PAGE: Bank book  (multi-counterparty aggregate)
+# =========================================================================================
+if page == "Bank book":
+    st.title("CCR Engine: Bank book (synthetic)")
+    st.markdown("Aggregate exposure and CVA across **20 counterparties / ~300 trades**. "
+                "Everything shown here is derived from the SYNTHETIC book in `data/book/` "
+                "(generated by `scripts/generate_book.py`); counterparty names, ratings and trade "
+                "economics are illustrative.")
+    if BOOK is None:
+        st.error("No book found at data/book/. Run `python -m scripts.generate_book --seed 7`.")
+        st.stop()
+
+    with st.spinner("Running the bank book ..."):
+        bank = cached_bank_book(int(n_paths), int(seed), rate_model, float(beta))
+    per_cp, totals = bank["per_cp"], bank["totals"]
+
+    st.caption(f"model: **{rate_model}** | paths: {int(n_paths):,} | seed: {int(seed)} | "
+               f"runtime: {bank['sim_meta']['runtime_s']:.1f}s | peak RAM: {bank['sim_meta']['peak_ram_mb']:.0f} MB")
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Total CVA", f"{totals['cva_cr']:.2f} cr")
+    k2.metric("Portfolio V today", f"{totals['v_today_cr']:.2f} cr")
+    k3.metric("SA-CCR EAD (sum)", f"{totals['saccr_ead_cr']:.1f} cr")
+    k4.metric("Model EAD = 1.4 x EEPE (sum)", f"{totals['model_ead_cr']:.1f} cr")
+
+    # CVA by counterparty
+    cva_sorted = per_cp.sort_values("cva_cr", ascending=False)
+    fig_cva = go.Figure(go.Bar(
+        x=cva_sorted["name"], y=cva_sorted["cva_cr"],
+        marker_color=["#E74C3C" if k == "none" else ("#F39C12" if k == "threshold" else "#27AE60")
+                      for k in cva_sorted["csa_kind"]],
+        hovertext=[f"{n}<br>{s}, {r}<br>CSA: {k}" for n, s, r, k in
+                   zip(cva_sorted["name"], cva_sorted["sector"], cva_sorted["rating"], cva_sorted["csa_kind"])],
+    ))
+    fig_cva.update_layout(title="CVA by counterparty (red = no CSA, orange = threshold, green = zero-threshold VM)",
+                          xaxis_title="counterparty", yaxis_title="CVA (crore)", height=400,
+                          margin=dict(l=40, r=20, t=50, b=120))
+    st.plotly_chart(fig_cva, use_container_width=True)
+
+    c1, c2 = st.columns(2)
+    with c1:
+        st.subheader("By rating")
+        st.dataframe(by_rating(per_cp).round(3), use_container_width=True)
+    with c2:
+        st.subheader("By sector")
+        st.dataframe(by_sector(per_cp).round(3), use_container_width=True)
+
+    st.subheader("Top 5 CVA contributors")
+    top5 = top_cva_contributors(per_cp, n=5).round(3)
+    top5["share_of_cva"] = top5["share_of_cva"].map("{:.1%}".format)
+    st.dataframe(top5, use_container_width=True)
+
+    st.subheader("Per-counterparty metrics")
+    st.dataframe(per_cp.round(3), use_container_width=True)
+
+    st.caption(f"Params source: **{config.PARAM_SOURCE}** (data/calibrated_params.json + CCIL ZCYC curve)  "
+               f"| SYNTHETIC book: 20 CPs, 300 trades generated by scripts/generate_book.py --seed 7")
+    st.stop()
+
+
+# =========================================================================================
+# PAGE: Single counterparty  (the original single-CP view, with CP selector)
+# =========================================================================================
 metrics = cached_metrics(scenario=scenario, r0=params["r0"], a=params["a"], b=params["b"],
                          sigma=params["sigma"] * sigma_mult, spot=params["spot"],
                          sigma_fx=params["sigma_fx"] * sigma_fx_mult, r_usd=R_USD_DEFAULT, rho=params["rho"],
                          n_paths=int(n_paths), seed=int(seed), rate_model=rate_model,
                          use_collateral=use_collateral,
                          threshold_cr=float(threshold_cr), mta_cr=float(mta_cr), mpor_bd=int(mpor_bd),
-                         credit_bp=float(credit_bp), lgd=float(lgd), beta=float(beta))
+                         credit_bp=float(credit_bp), lgd=float(lgd), beta=float(beta),
+                         cp_id=cp_id_sel)
 
 
 # ---------------------------------------------------------------- header + KPI tiles
-st.title("CCR Engine: ABC Steel")
+_display_name = "ABC Steel" if cp_id_sel is None else cp_pick.split(" - ", 1)[1].split(" (")[0]
+st.title(f"CCR Engine: {_display_name}")
 st.markdown("Monte Carlo counterparty credit risk, CVA and Basel SA-CCR for an INR swap + FX book.")
 st.caption("About: source on [github.com/Sumit642-ai/ccr-engine]"
            "(https://github.com/Sumit642-ai/ccr-engine).")
-st.caption(f"Scenario: **{scenario}** | model: **{rate_model}** | main case: **{metrics['main_case']}** | "
-           f"paths: {int(n_paths):,} | seed: {int(seed)}")
+st.caption(f"Counterparty: **{_display_name}** | scenario: **{scenario}** | model: **{rate_model}** | "
+           f"main case: **{metrics['main_case']}** | paths: {int(n_paths):,} | seed: {int(seed)}")
 
 cva_main = metrics["cva"][metrics["main_case"]]
 saccr_ead = metrics["saccr_ead_margined"] if use_collateral else metrics["saccr_ead_unmargined"]

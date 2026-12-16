@@ -75,7 +75,15 @@ def test_at_par_swap_is_zero_today_under_hull_white(monkeypatch):
 
 # ---------------------------------------------------------------- martingale test
 def test_martingale_check_discounted_bond_is_constant_in_mean(monkeypatch):
-    """Under HW, E[D(0,T) * P(T, T + s)] should equal P_M(0, T + s) when T + s = horizon."""
+    """Under HW, E[D(0, T)] should equal the market P_M(0, T) (curve-fit martingale check).
+
+    Tolerance = 4 x the MC standard error of the sample mean, which is tight (4-sigma passes
+    99.99% of the time under the null) and shrinks as sqrt(n_paths), unlike a fixed % tolerance
+    which was both loose on this many paths and still seed-fragile.
+
+    We compare against the SAME curve the HW model was fitted to inside simulate_all; otherwise
+    the gap is model-vs-market, not Monte-Carlo noise.
+    """
     monkeypatch.setenv("CCR_ALLOW_DEMO_CURVE", "1")
     cfg = replace(CFG_HW, n_paths=40_000, horizon=3.0, seed=7)
     sim = simulate_all(cfg, mpor=0.0)
@@ -84,11 +92,12 @@ def test_martingale_check_discounted_bond_is_constant_in_mean(monkeypatch):
     area = 0.5 * (rates[:, :-1] + rates[:, 1:]) * np.diff(times)
     integral = np.concatenate([np.zeros((rates.shape[0], 1)), np.cumsum(area, axis=1)], axis=1)
     D = np.exp(-integral)
-    # P(T, T) = 1; so E[D(0, T)] should equal P_M(0, T) (basic check of curve fit).
     T_idx = -1
-    mean_D = D[:, T_idx].mean()
-    expected = float(CURVE.P(times[T_idx]))
-    assert mean_D == pytest.approx(expected, rel=3e-2)             # Monte Carlo tolerance
+    mean_D = float(D[:, T_idx].mean())
+    model = build_rate_model(cfg)                                    # exactly what the sim used
+    expected = float(model.hw.curve.P(times[T_idx]))
+    se = float(D[:, T_idx].std(ddof=1) / np.sqrt(cfg.n_paths))
+    assert abs(mean_D - expected) < 4.0 * se                        # 4 x MC standard error
 
 
 # ----------------------------------------------------- end-to-end pipeline runs under HW

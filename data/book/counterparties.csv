@@ -1,0 +1,21 @@
+cp_id,name,sector,rating,credit_spread_bp,recovery
+CP01,ABC Steel,large corporate,BBB,250,0.4
+CP02,Saraswati Dairies,bank,AAA,40,0.4
+CP03,Fortis Shipping,large corporate,AAA,40,0.4
+CP04,Dakshin NBFC,bank,AA,80,0.4
+CP05,Orion Realty,large corporate,BBB,250,0.4
+CP06,Eastern Power,large corporate,A,140,0.4
+CP07,Palash Agro,large corporate,AA,80,0.4
+CP08,Narmada Infra,bank,AAA,40,0.4
+CP09,Tungabhadra Foods,large corporate,AA,80,0.4
+CP10,Udupi Marine,NBFC,AAA,40,0.4
+CP11,Zuari Trading,mid corporate,A,140,0.4
+CP12,Alpha Finance Bank,NBFC,BBB,250,0.4
+CP13,Coromandel Credit,large corporate,BBB,250,0.4
+CP14,Lumbini Paper,large corporate,BBB,250,0.4
+CP15,Jalaram Logistics,bank,AA,80,0.4
+CP16,Indus Pharma,large corporate,BBB,250,0.4
+CP17,Bharat Textiles,NBFC,A,140,0.4
+CP18,Quartz Electronics,bank,AA,80,0.4
+CP19,Himalayan Autos,NBFC,AA,80,0.4
+CP20,Rohini Hotels,mid corporate,BBB,250,0.4

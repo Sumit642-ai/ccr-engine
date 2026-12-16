@@ -26,6 +26,10 @@ data/demo/*
 !data/demo/inr_curve_sample.json
 !data/demo/ccil_nss_sample.json
 !data/calibrated_params.json
+# Synthetic multi-CP book: reproducible from scripts/generate_book.py --seed 7; committed so
+# tests and the Streamlit app run straight from a clone.
+!data/book/
+!data/book/*.csv
 
 # Legacy scratch at project root
 test.py

@@ -67,6 +67,31 @@ def run_simulation(scenario: str, r0: float, a: float, b: float, sigma: float, s
             "cfg_params": {"spot": spot, "r_usd": r_usd}}
 
 
+def run_simulation_for_trades(trades: dict[str, dict], r0: float, a: float, b: float, sigma: float,
+                               spot: float, sigma_fx: float, r_usd: float, rho: float, n_paths: int,
+                               seed: int, rate_model: str | None = None) -> dict[str, Any]:
+    """Like run_simulation, but with a pre-built `trades` dict (skips build_trades).
+
+    Used by the app's single-CP drill-down so it can price any counterparty's book from
+    data/book/ without going through the at_market / legacy_7pct_book machinery.
+    """
+    cfg = SimulationConfig(r0=r0, a=a, b=b, sigma=sigma, spot=spot, sigma_fx=sigma_fx, r_usd=r_usd, rho=rho,
+                           n_paths=n_paths, seed=seed,
+                           rate_model=rate_model if rate_model is not None else config.RATE_MODEL)
+    with _patched_trades(trades):
+        v_today = float(price_portfolio_vasicek(cfg).iloc[-1]["vasicek_cr"]) * CRORE
+        sim = simulate_all(cfg, mpor=MPOR_YEARS)
+        values, ids = revalue_portfolio(sim, cfg)
+    v_main, v_look = values_on_main_and_lookback(values, sim)
+    times_main = sim["time"][sim["main_idx"]]
+    disc_main = stochastic_discount(sim["rates"], sim["time"])[:, sim["main_idx"]]
+    rates_main = sim["rates"][:, sim["main_idx"]]
+    return {"v_main": v_main, "v_look": v_look, "times": times_main, "disc": disc_main, "rates": rates_main,
+            "ids": ids, "trades": trades, "v_today": v_today, "values_all": values[:, 0, :],
+            "scenario": "custom", "rate_model": cfg.rate_model,
+            "cfg_params": {"spot": spot, "r_usd": r_usd}}
+
+
 def compute_metrics(sim: dict[str, Any], use_collateral: bool, threshold: float, mta: float, mpor_bd: int,
                     credit_spread: float, lgd: float, beta: float) -> dict[str, Any]:
     """Exposure profiles, CVA (independent and wrong-way), CS01, SA-CCR, and the dashboard tables.

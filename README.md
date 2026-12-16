@@ -33,6 +33,47 @@ calibrated (a = 0.35, σ = 1.25 %) as Vasicek, spot = 92.42, 10,000 paths, nette
 The legacy 7 % book scenario is also included: V today ≈ −12 cr, CVA near zero because exposure
 has flipped to the counterparty (would call for DVA; not implemented).
 
+### Bank book (20 counterparties, ~300 trades — SYNTHETIC)
+
+Upgrade 2 adds a **synthetic multi-counterparty book** under `data/book/` so the engine can be
+exercised as a real bank CCR system would see it. Everything about the book is illustrative:
+rating → credit-spread tables, sector mix, CSA mix, trade economics are generated reproducibly
+by `scripts/generate_book.py --seed 7` and committed to `data/book/*.csv`.
+
+Headline numbers (Hull-White + CCIL, 5,000 paths, seed 42, 20 CPs, 300 trades):
+
+| Slice | n_trades | V today (cr) | peak EE (cr) | EPE (cr) | CVA (cr) | SA-CCR EAD (cr) |
+|---|---|---|---|---|---|---|
+| **Portfolio total** | 300 | −4.1 | 53.4 | 22.4 | **2.65** | 291.1 |
+| By rating: AAA | 46 | −33.3 | 3.8 | 1.2 | 0.04 | 38.1 |
+| By rating: AA  | 116 | 23.0 | 9.9 | 3.0 | 0.18 | 89.5 |
+| By rating: A   | 34 | 4.4 | 15.7 | 7.0 | 0.69 | 58.7 |
+| By rating: BBB | 104 | 1.8 | 24.0 | 11.2 | **1.76** | 104.7 |
+| By sector: banks           | 90 | 3.8 | 6.1 | 1.7 | 0.09 | 68.7 |
+| By sector: NBFCs           | 69 | 18.4 | 13.9 | 5.3 | 0.52 | 83.0 |
+| By sector: large corporates | 122 | −26.8 | 26.0 | 11.9 | 1.61 | 115.6 |
+| By sector: mid corporates   | 19 | 0.5 | 7.4 | 3.5 | 0.43 | 23.9 |
+
+CVA by CSA type (same portfolio, same simulation):
+
+| CSA kind | Share of CVA |
+|---|---|
+| No CSA (6 CPs)                  | **1.64 cr** |
+| Threshold (TH 5-10 cr, 9 CPs)   | 0.90 cr |
+| Zero-threshold daily VM (5 CPs) | **0.11 cr** |
+
+A zero-threshold daily VM CSA takes a counterparty's CVA down to roughly 7 % of what the same
+trades would cost uncollateralised. The 5 banks with daily VM contribute 4 % of the book's CVA
+despite holding 30 % of the trades.
+
+**Top-5 CVA contributors** (each one's share of total book CVA): Lumbini Paper (21 %, BBB, no
+CSA), Bharat Textiles (18 %, A, no CSA), Rohini Hotels (13 %, BBB, no CSA), Indus Pharma (10 %,
+BBB, threshold CSA), ABC Steel (9 %, BBB, threshold CSA). **CVA is driven by rating, CSA and
+trade direction — in that order**: the two biggest numbers are BBB/A names with no CSA; the next
+three carry a CSA but either have a lot of 10y pay-fixed risk (ABC Steel) or large notional. No
+bank makes the top 5 even though banks hold 30 % of the trades, because daily VM wipes out the
+exposure.
+
 ### Why Hull-White
 
 Vasicek's calibrated `b` is 5.76 % — a historical long-run average of the Indian 3-month rate.

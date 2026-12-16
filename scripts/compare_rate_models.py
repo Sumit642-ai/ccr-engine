@@ -3,8 +3,8 @@
 Fair comparison recipe:
   - Both models share the historical (a, sigma) in data/calibrated_params.json
     (what a desk calibrating once would use for either).
-  - Vasicek: calibrated b, and r0 = today's 3-month zero yield from the CCIL curve
-    (so the two models agree on today's short rate, not on the historical placeholder).
+  - Vasicek: calibrated b, and r0 = CCIL instantaneous short rate f_M(0, 0) (so the
+    two models agree on today's short rate — HW uses f_M(0, 0) by construction).
   - Hull-White: the CCIL ZCYC curve; r0 = f_M(0, 0) by construction.
   - at_market book is struck off EACH model's own par rate, which is what a desk using
     that model would do.
@@ -44,10 +44,10 @@ def _params_for(model_name: str, curve) -> dict:
     """Return (r0, a, b, sigma, spot, sigma_fx, r_usd, rho) for each model from calibration + CCIL.
 
     One source: data/calibrated_params.json for the historical params (a, b, sigma, sigma_fx, rho,
-    spot) + the CCIL curve for r0 (3-month zero). Vasicek keeps its calibrated b; Hull-White gets
-    the whole CCIL curve. Both use the same (a, sigma).
+    spot) + the CCIL curve for r0 (instantaneous short f(0, 0)). Vasicek keeps its calibrated b;
+    Hull-White gets the whole CCIL curve. Both use the same (a, sigma); both start at the same r0.
     """
-    r0_from_curve = float(curve.yield_at(0.25))
+    r0_from_curve = float(curve.forward(0.0))                # instantaneous short, matches HW
     base = SimulationConfig()                        # pulls calibrated when USE_CALIBRATED is True
     return {
         "r0":       r0_from_curve,
@@ -135,7 +135,7 @@ def _parameters_banner(results: dict) -> None:
     for name, r in results.items():
         p = r["params"]
         rows[name] = {
-            "r0 (%)":        f"{p['r0']*100:.3f} (CCIL 3M zero)",
+            "r0 (%)":        f"{p['r0']*100:.3f} (CCIL f(0,0))",
             "a":             f"{p['a']:.4f} ({config.PARAM_SOURCE})",
             "b (%)":         (f"{p['b']*100:.3f} ({config.PARAM_SOURCE})" if name == "vasicek"
                               else "n/a (curve)"),
@@ -270,7 +270,7 @@ def main() -> None:
     print(
         "\nReading this: Hull-White reprices the whole CCIL curve exactly, so its model-implied 10y "
         "yield equals the market's and its at_market book is worth N * A * spread. Vasicek shares the "
-        "same (a, sigma) and starts from the same 3M short rate, but drifts r towards its calibrated b, "
+        "same (a, sigma) and starts from the same instantaneous short f(0, 0), but drifts r towards its calibrated b, "
         "so long-dated discount factors differ from the curve. T3 (10y pay-fixed) is where this shows "
         "up most: HW's upward-sloping forwards mean larger expected floating payouts and a higher EE."
     )
