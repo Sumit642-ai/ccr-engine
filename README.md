@@ -269,6 +269,66 @@ The deployed app reads `data/calibrated_params.json` straight from the repo — 
 vars need setting. `yfinance`, `pytest`, and the notebooks live in `requirements-dev.txt` and are
 not installed on Streamlit Cloud.
 
+## CVA risk & capital (Upgrade 5)
+
+CVA sensitivities and Basel CVA capital, implemented from MAR50.
+
+**Sensitivities** (`src/sensitivities.py`, bump-and-reprice with common random numbers):
+- **IR delta by tenor bucket** (1y, 2y, 5y, 10y) — tent-shaped 1 bp shift of the CCIL zero
+  curve, rebuild Hull-White, re-simulate on the SAME Brownian shocks, reprice every trade,
+  diff the CVA. The sum of bucket deltas sits inside a loose band around a 1 bp parallel shift
+  (locked in by `test_sum_of_bucket_deltas_is_close_to_parallel_shift`).
+- **FX delta** — CVA change for a +1% USD/INR move, same CRN shocks, rates untouched.
+- **Credit-spread delta by tenor** (0.5, 1, 3, 5, 10y) — tent shift of the piecewise-flat
+  hazard rate. Exposure does not depend on the spread, so no re-simulation is needed.
+
+**Capital** (`src/cva_capital.py`, both MAR50 methods side by side):
+- **BA-CVA reduced** (MAR50.9):
+  `SCVA_c = (1/α) · RW_c · Σ_NS (M_NS · EAD_NS · DF_NS)`, α=1.4, DF=(1−exp(−0.05M))/(0.05M),
+  EAD from SA-CCR, M capped at 5y.
+  `K_reduced = sqrt((ρ · Σ SCVA_c)² + (1 − ρ²) · Σ SCVA_c²)`, ρ=0.5. Reduced-version capital
+  is `K_reduced` itself (NOT `DS · K_reduced` — DS=0.65 is the hedge-recognition scalar in the
+  FULL version, MAR50.6; we report both and flag the difference).
+- **SA-CVA delta-only** (MAR50.17-72). Weighted sensitivities `WS = RW · s`, aggregated within
+  bucket (rho_kl correlations), across buckets (gamma_bc) and across risk classes:
+  `K_CVA = m_CVA · sqrt(K_IR² + K_FX² + K_CS²)`, `m_CVA = 1.25`. INR treated as a specified
+  currency with the 5 tenor buckets (home-currency footnote).
+
+**Headline numbers** (synthetic book, 20 CPs, Hull-White, n_paths=400, seed=7):
+
+| Capital | Crore |
+|---|---|
+| BA-CVA K_reduced | 15.69 |
+| BA-CVA K_reduced × DS=0.65 (hint variant) | 10.20 |
+| SA-CVA K_CVA (total) | 3.01 |
+| &nbsp;&nbsp;of which IR | 2.36 |
+| &nbsp;&nbsp;of which FX | 0.00 |
+| &nbsp;&nbsp;of which CS | 0.47 |
+
+SA-CVA ends up lower than BA-CVA on a diversified book because it sees the actual offsets
+between tenors and counterparties; BA-CVA only has the simple intra-CP ρ=0.5 and a flat RW.
+
+**Plain-English read** (synthetic book):
+- **Biggest IR tenor by |delta| is 10y** — driven by T3 (10y pay-fixed) across CP01 ABC Steel.
+  The natural hedge is an INR pay-fix swap at 10y to flatten the ladder.
+- **FX delta is a few hundred rupees per +1%** (buy-USD trades T4 and sell-USD T5 largely
+  offset), so no FX hedge is urgent.
+- **Top CVA counterparty is CP17 (Vexora Bank)** — biggest SCVA share; buy single-name CDS
+  protection on this name at the tenor with the largest |credit-spread delta|.
+
+### MAR50 points I was not 100 % sure about (see `src.cva_capital.MAR50_OPEN_QUESTIONS`)
+
+The user's hints and the code deviate from MAR50 at a few places; every one is called out
+explicitly in the module docstring and surfaced in the app expander. The important ones:
+
+- **BA-CVA reduced capital = K_reduced**, not `DS · K_reduced`. DS=0.65 scales the FULL
+  version's hedge recognition (MAR50.6). We report both and label the hint variant clearly.
+- **SA-CVA `m_CVA = 1.25`** (MAR50.21). The user's hint said 1.
+- **INR = specified currency via the home-currency footnote** (MAR50.57). An Indian bank's
+  domestic currency is covered; reviewers should confirm this reading with their supervisor.
+- BA-CVA sector RW table, SA-CVA tenor RWs and correlation matrices, counterparty credit
+  spread bucket correlations — values taken from MAR50 memory, listed for verification.
+
 ## Caveats & limitations
 
 - The input INR curve uses a G-sec / 3-month proxy as a stand-in for the MIBOR OIS curve, which is

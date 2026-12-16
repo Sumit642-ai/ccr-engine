@@ -130,11 +130,12 @@ with st.sidebar:
                + (f" ({DEFAULTS.get('calibration_date', '?')})" if DEFAULTS["source"] == "calibrated" else ""))
 
     page = st.radio("Page", ["Single counterparty", "Bank book", "Pre-deal pricing",
-                              "Model validation"], key="page",
+                              "Model validation", "CVA risk & capital"], key="page",
                     help="Single CP: drill into one counterparty's exposure and CVA. "
                          "Bank book: 20 CPs / ~300 trades in aggregate (SYNTHETIC book). "
                          "Pre-deal pricing: incremental CVA for a hypothetical new trade. "
-                         "Model validation: rolling-window backtest of the risk factors.")
+                         "Model validation: rolling-window backtest of the risk factors. "
+                         "CVA risk & capital: sensitivities ladder, BA-CVA and SA-CVA capital.")
 
     if BOOK is not None:
         cp_options = ["ABC Steel (original)"] + [
@@ -401,6 +402,111 @@ if page == "Model validation":
   mis-specification folds into the model residual, so the L2 test under-states curve-shape errors.
   A proper test needs a multi-factor curve under HJM/LMM.
         """.strip())
+    st.stop()
+
+
+# =========================================================================================
+# PAGE: CVA risk & capital  (sensitivities ladder + BA-CVA vs SA-CVA)
+# =========================================================================================
+if page == "CVA risk & capital":
+    st.title("CCR Engine: CVA risk & capital")
+    st.markdown("Bump-and-reprice CVA sensitivities (IR tenor ladder, FX, counterparty credit spread "
+                "by tenor) and the two Basel CVA capital measures: **BA-CVA reduced** (MAR50.9) and "
+                "**SA-CVA delta-only** (MAR50.17-72). Sensitivities use common random numbers for stability.")
+    if BOOK is None:
+        st.error("No book found at data/book/. Run `python -m scripts.generate_book --seed 7`.")
+        st.stop()
+
+    cfg_cap_n = st.sidebar.slider("Sensitivities: paths", 200, 2000, 600, 100,
+                                   help="Fewer paths = faster ladder; CRN keeps noise low even at 600.")
+    rate_model_pick = "hull_white"              # IR delta needs HW
+    st.caption("Rate model: Hull-White (IR tenor-bucket bumps need the market zero curve).")
+
+    with st.spinner("Running bank book + ladder sensitivities ..."):
+        from dataclasses import replace
+        from src.sensitivities import (cps_from_book, draw_common_shocks, ir_delta_per_tenor,
+                                        fx_delta, credit_spread_delta_per_tenor)
+        from src.cva_capital import (ba_cva_reduced, capital_summary, sa_cva_capital,
+                                      MAR50_OPEN_QUESTIONS)
+        from src.portfolio import run_bank_book
+        cfg_cap = replace(SimulationConfig(), rate_model=rate_model_pick, n_paths=cfg_cap_n, seed=7)
+        book_result = run_bank_book(BOOK, cfg_cap, use_collateral=True, beta=0.0,
+                                     keep_ee_profiles=False, verbose=False)
+        per_cp = book_result["per_cp"]
+        cps = cps_from_book(BOOK)
+        draws = draw_common_shocks(cfg_cap)
+        ir_df = ir_delta_per_tenor(cps, cfg_cap, draws)
+        fx_s = fx_delta(cps, cfg_cap, draws)
+        cs_df = credit_spread_delta_per_tenor(cps, cfg_cap, draws)
+
+    # --- Sensitivity ladder (book-wide IR delta bar chart) --------------------------------
+    st.subheader("IR delta ladder (book-wide, rupees per 1 bp)")
+    import plotly.graph_objects as go
+    tenor_cols = [c for c in ir_df.columns if c not in ("parallel", "sum_buckets")]
+    ladder = ir_df[tenor_cols].sum(axis=0)
+    fig_ir = go.Figure(go.Bar(x=tenor_cols, y=ladder.values / CRORE, text=[f"{v:+.4f}" for v in ladder.values / CRORE],
+                               textposition="outside"))
+    fig_ir.update_layout(yaxis_title="CVA delta per 1 bp (crore)", xaxis_title="Tenor bucket",
+                         height=340, margin=dict(t=20, b=40, l=10, r=10))
+    st.plotly_chart(fig_ir, use_container_width=True)
+    with st.expander("IR delta per counterparty (crore / bp)"):
+        st.dataframe((ir_df / CRORE).style.format("{:+.5f}"), use_container_width=True)
+
+    # --- FX + credit ladders ---------------------------------------------------------------
+    c1, c2 = st.columns(2)
+    with c1:
+        st.subheader("FX delta (per +1% USD/INR)")
+        st.dataframe((fx_s / CRORE).to_frame("delta_cr").style.format("{:+.5f}"),
+                     use_container_width=True, height=300)
+        st.caption(f"Book total: {fx_s.sum() / CRORE:+.5f} cr per +1%")
+    with c2:
+        st.subheader("Credit-spread delta ladder (by tenor)")
+        cs_book = cs_df.sum(axis=0)
+        fig_cs = go.Figure(go.Bar(x=cs_book.index, y=cs_book.values / CRORE,
+                                   text=[f"{v:+.5f}" for v in cs_book.values / CRORE], textposition="outside"))
+        fig_cs.update_layout(yaxis_title="CVA delta per 1 bp (crore)", xaxis_title="Tenor",
+                             height=300, margin=dict(t=20, b=40, l=10, r=10))
+        st.plotly_chart(fig_cs, use_container_width=True)
+
+    # --- BA-CVA vs SA-CVA ------------------------------------------------------------------
+    st.subheader("Basel CVA capital: BA-CVA reduced vs SA-CVA delta-only")
+    ns_by_cp = {cp: [{"M": None, "trades": per_cp.loc[cp, :].to_dict() if False else cps[cp]["trades"],
+                       "EAD": float(per_cp.loc[cp, "saccr_ead_cr"]) * CRORE}]
+                for cp in per_cp.index}
+    ba = ba_cva_reduced(per_cp, ns_by_cp)
+    sa = sa_cva_capital(ir_df, fx_s, cs_df, per_cp)
+    st.dataframe(capital_summary(ba, sa).style.format({"crore": "{:,.4f}"}),
+                 use_container_width=True)
+
+    # --- SCVA per counterparty -------------------------------------------------------------
+    st.subheader("BA-CVA: SCVA contribution by counterparty")
+    scva = ba["scva"].copy()
+    scva["share"] = scva["SCVA_cr"] / scva["SCVA_cr"].sum() if scva["SCVA_cr"].sum() > 0 else 0.0
+    st.dataframe(scva.style.format({"RW": "{:.3%}", "sum_M_EAD_DF_cr": "{:,.3f}",
+                                      "SCVA_cr": "{:,.4f}", "share": "{:.1%}"}),
+                 use_container_width=True, height=360)
+
+    # --- Plain-English read --------------------------------------------------------------
+    top_cp = scva["SCVA_cr"].idxmax() if len(scva) else None
+    top_tenor = ladder.abs().idxmax() if len(ladder) else None
+    top_cs_tenor = cs_book.abs().idxmax() if len(cs_book) else None
+    with st.expander("Plain-English read: which hedge to buy"):
+        st.markdown(f"""
+- **Biggest IR tenor by |delta|: {top_tenor}.** A pay-fixed book is in the money when rates rise,
+  so you'd buy an INR PAY-FIX swap at that tenor to flatten the IR delta ladder.
+- **FX delta: {fx_s.sum() / CRORE:+.4f} cr per +1%.** Hedge with the corresponding leg of a
+  USD/INR forward (sell USD if the delta is positive).
+- **Top CVA counterparty: {top_cp}** - biggest CDS protection need; buy CDS on this name at the
+  tenor with the largest |credit spread delta| ({top_cs_tenor}).
+- **BA-CVA vs SA-CVA.** BA-CVA is formulaic (RW x M x EAD x DF) and ignores correlations across
+  risk factors except the simple intra-CP rho = 0.5. SA-CVA weights the ACTUAL sensitivities,
+  so when rates and FX pull in opposite directions on different trades, SA-CVA sees the
+  offset and BA-CVA does not - SA-CVA is usually lower on diversified books.
+        """.strip())
+
+    with st.expander("MAR50 points I was not 100% sure about"):
+        for q in MAR50_OPEN_QUESTIONS:
+            st.markdown(f"- {q}")
     st.stop()
 
 

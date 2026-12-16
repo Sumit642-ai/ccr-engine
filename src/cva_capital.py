@@ -1,0 +1,365 @@
+"""Basel CVA capital: BA-CVA reduced version and SA-CVA delta-only (MAR50).
+
+This module turns the CCR engine's exposures and CVA sensitivities into regulator-defined
+capital. Two parallel methods:
+
+  1. BA-CVA (Basic Approach, "reduced" version). A simple formula every supervisor can audit:
+         SCVA_c = (1/alpha) * RW_c * sum over netting sets of (M_NS * EAD_NS * DF_NS)
+         K_reduced = sqrt((rho * sum_c SCVA_c)^2 + (1 - rho^2) * sum_c SCVA_c^2)
+     with alpha=1.4, rho=0.5, DF = (1 - exp(-0.05 M)) / (0.05 M), EAD from SA-CCR.
+     Capital under the REDUCED version is K_reduced itself: there is no additional "DS" discount
+     scalar (DS = 0.65 belongs to the hedge-recognition term of the FULL version, MAR50.6).
+     We FLAG this because the user hint said "capital = DS * K_reduced with DS = 0.65".
+
+  2. SA-CVA, delta-only. Uses the CVA sensitivities (src.sensitivities) directly:
+         WS_k = RW_k * s_k                                         (weighted sensitivity)
+         K_b = sqrt(sum_k WS_k^2 + sum_{k != l} rho_kl * WS_k * WS_l)   (per bucket)
+         K_cls = sqrt(sum_b K_b^2 + sum_{b != c} gamma_bc * K_b * K_c)  (per risk class)
+         K_CVA = m_CVA * sqrt(sum_cls K_cls^2)
+     Three risk classes here: IR, FX and counterparty credit spread. MAR50 adds equity, commodity
+     and reference credit spread; we omit them because our book has none. m_CVA = 1.25 per
+     MAR50.21 (the user's hint of 1 is FLAGGED).
+
+The risk weights and correlations are taken from MAR50 to the best of my recollection, with a
+section at the bottom listing every number I was not 100% sure about so a reviewer can check.
+Amounts are rupees internally; summary() prints crore.
+"""
+from __future__ import annotations
+
+from typing import Any, Mapping
+
+import numpy as np
+import pandas as pd
+
+from src.config import CRORE
+
+
+# ================================================================== MAR50 TABLES
+# ---- Basic Approach risk weights by sector and credit quality (IG / HY).   (MAR50.56)
+# User's hints are consistent with my recollection for the four sectors they listed. Numbers
+# the user did NOT hint at come from my memory - flagged in MAR50_OPEN_QUESTIONS at the bottom.
+RW_BA_CVA: dict[str, dict[str, float]] = {
+    "sovereign":            {"IG": 0.005, "HY": 0.02},
+    "local government":     {"IG": 0.010, "HY": 0.03},
+    "financials":           {"IG": 0.050, "HY": 0.12},  # banks, NBFCs, insurers
+    "basic materials":      {"IG": 0.030, "HY": 0.07},  # includes industrials, energy, mining, manufacturing
+    "consumer":             {"IG": 0.030, "HY": 0.085},
+    "technology":           {"IG": 0.020, "HY": 0.055},  # also telecommunications
+    "health care":          {"IG": 0.015, "HY": 0.05},
+    "other":                {"IG": 0.030, "HY": 0.12},
+}
+
+# Map our book's sectors ("bank", "NBFC", "large corporate", "mid corporate") onto MAR50 sectors.
+# Corporates default to "basic materials" (which covers industrials in MAR50); the user can
+# refine by filling in a specific sector tag on the counterparty row later.
+SECTOR_TO_MAR50: dict[str, str] = {
+    "bank": "financials",
+    "NBFC": "financials",
+    "large corporate": "basic materials",
+    "mid corporate": "basic materials",
+    "sovereign": "sovereign",
+    "local government": "local government",
+    "corporate - consumer": "consumer",
+    "corporate - technology": "technology",
+    "corporate - health": "health care",
+}
+
+IG_RATINGS: set[str] = {"AAA", "AA", "A", "BBB"}
+
+
+def rw_ba_cva(sector: str, rating: str) -> float:
+    """BA-CVA risk weight for a counterparty (decimal). IG when rating is AAA/AA/A/BBB."""
+    mar_sector = SECTOR_TO_MAR50.get(sector, "other")
+    quality = "IG" if rating in IG_RATINGS else "HY"
+    return RW_BA_CVA[mar_sector][quality]
+
+
+# ---- SA-CVA: IR delta risk weights (MAR50.59) and correlations (MAR50.60).
+# INR is NOT in the list of specified currencies (EUR, USD, GBP, AUD, JPY, SEK, CAD, plus the
+# bank's home currency). For an INDIAN bank, INR is a specified currency by the "home currency"
+# footnote; we treat it as such here and FLAG the point. RWs for the five tenors:
+RW_SACVA_IR_SPECIFIED: dict[str, float] = {        # per tenor bucket
+    "1y":  0.0159,
+    "2y":  0.0133,
+    "5y":  0.0106,
+    "10y": 0.0106,
+    "30y": 0.0106,
+}
+# Correlations between IR tenor buckets within the same currency (symmetric, 1.0 on diagonal).
+RHO_SACVA_IR: pd.DataFrame = pd.DataFrame(
+    index=["1y", "2y", "5y", "10y", "30y"],
+    columns=["1y", "2y", "5y", "10y", "30y"],
+    data=[[1.00, 0.91, 0.72, 0.55, 0.31],
+          [0.91, 1.00, 0.87, 0.72, 0.45],
+          [0.72, 0.87, 1.00, 0.91, 0.68],
+          [0.55, 0.72, 0.91, 1.00, 0.83],
+          [0.31, 0.45, 0.68, 0.83, 1.00]], dtype=float,
+)
+# Across-bucket (different currencies) correlation.
+GAMMA_SACVA_IR: float = 0.50
+
+# ---- FX delta (MAR50.63-64). Our book's only FX factor is USD/INR, so one bucket.
+RW_SACVA_FX: float = 0.11                           # per currency pair
+GAMMA_SACVA_FX: float = 0.60                        # across currency pairs
+
+# ---- Counterparty credit spread (MAR50.66-68). RWs by sector + rating; we use the simpler
+# two-level table (IG / HY) averaged across sectors - MAR50 gives a 2D table. The user hint
+# did not specify so we pick a representative and flag.
+RW_SACVA_CS_IG: dict[str, float] = {               # per tenor (year)
+    "0.5y": 0.005, "1y": 0.005, "3y": 0.005, "5y": 0.005, "10y": 0.005,
+}
+RW_SACVA_CS_HY: dict[str, float] = {
+    "0.5y": 0.03, "1y": 0.03, "3y": 0.03, "5y": 0.03, "10y": 0.03,
+}
+# Correlations between tenors (same CP): 90% (MAR50.69 says single value by tenor-pair; we use flat).
+RHO_SACVA_CS_TENOR: float = 0.90
+# Across buckets (different CPs): 50% if same rating category, otherwise lower (MAR50.70). Two
+# tiers used here: 50% within same bucket group, 10% across (I need to verify, flagged).
+GAMMA_SACVA_CS_SAME_GROUP: float = 0.50
+GAMMA_SACVA_CS_DIFF_GROUP: float = 0.10
+
+# ---- top-level
+ALPHA: float = 1.4
+RHO_BA: float = 0.5
+DS_BA_FULL: float = 0.65                           # discount scalar (hedge recognition in the FULL version)
+M_CAP: float = 5.0                                 # MAR50.8: effective maturity capped at 5y
+M_CVA: float = 1.25                                # MAR50.21 - user hint said 1 (flagged)
+
+
+# ================================================================== BA-CVA
+def _effective_maturity_cap(trades: Mapping[str, Mapping[str, Any]]) -> float:
+    """Netting-set effective maturity M (years), notional-weighted remaining maturity, capped at M_CAP.
+
+    MAR50.8 says M is the one used in RWA calculations, floored at 1 year. For simplicity we
+    use notional-weighted remaining maturity across all trades in the netting set. FX forward
+    notionals are converted to rupees via the strike (consistent with SA-CCR adjusted notional).
+    """
+    num = den = 0.0
+    for t in trades.values():
+        if t["type"] == "IRS":
+            n = float(t["notional"])
+        else:
+            n = float(t["notional_usd"]) * float(t.get("strike", 1.0))
+        m = float(t["maturity"])
+        num += n * m
+        den += n
+    if den <= 0:
+        return 1.0
+    return float(min(max(num / den, 1.0), M_CAP))
+
+
+def discount_factor(m: float) -> float:
+    """BA-CVA supervisory discount factor: DF(M) = (1 - exp(-0.05 M)) / (0.05 M). = 1 at M -> 0."""
+    if m <= 0:
+        return 1.0
+    return (1.0 - np.exp(-0.05 * m)) / (0.05 * m)
+
+
+def scva_counterparty(rating: str, sector: str,
+                      netting_sets: list[dict[str, Any]]) -> dict[str, float]:
+    """BA-CVA per counterparty: SCVA_c = (1/alpha) * RW * sum_NS (M * EAD * DF).
+
+    `netting_sets` is a list of dicts with keys {"M": years, "EAD": rupees, "trades": dict (optional)}.
+    If "M" is missing we compute it from trades. Returns a dict with RW, the summed inner term and SCVA.
+    """
+    rw = rw_ba_cva(sector, rating)
+    inner = 0.0
+    for ns in netting_sets:
+        m = ns.get("M") if ns.get("M") is not None else _effective_maturity_cap(ns.get("trades", {}))
+        inner += float(m) * float(ns["EAD"]) * discount_factor(float(m))
+    scva = (1.0 / ALPHA) * rw * inner
+    return {"RW": rw, "M_EAD_DF_sum": inner, "SCVA": scva}
+
+
+def ba_cva_reduced(per_cp: pd.DataFrame, netting_sets_by_cp: dict[str, list[dict[str, Any]]]
+                   ) -> dict[str, Any]:
+    """BA-CVA, reduced version (no hedges, no diversification).
+
+    `per_cp` is the run_bank_book() DataFrame (needs columns name, sector, rating).
+    `netting_sets_by_cp[cp_id]` is a list of netting-set dicts with EAD and (M or trades).
+    Returns:
+        scva         : DataFrame per CP (RW, SCVA in rupees)
+        K_reduced    : capital in rupees under the reduced version
+        K_full       : DS_BA_FULL * K_reduced  (what the user's hint gives; reported for comparison
+                       and clearly LABELLED as 'if DS were applied')
+    """
+    rows = []
+    for cp_id, ns_list in netting_sets_by_cp.items():
+        rec = per_cp.loc[cp_id]
+        r = scva_counterparty(rec["rating"], rec["sector"], ns_list)
+        rows.append({"cp_id": cp_id, "name": rec["name"], "sector": rec["sector"],
+                     "rating": rec["rating"], "RW": r["RW"],
+                     "sum_M_EAD_DF_cr": r["M_EAD_DF_sum"] / CRORE,
+                     "SCVA_cr": r["SCVA"] / CRORE})
+    if rows:
+        scva_df = pd.DataFrame(rows).set_index("cp_id")
+    else:
+        scva_df = pd.DataFrame(columns=["name", "sector", "rating", "RW", "sum_M_EAD_DF_cr", "SCVA_cr"])
+        scva_df.index.name = "cp_id"
+    s = scva_df["SCVA_cr"].to_numpy() * CRORE               # back to rupees for the formula
+    k_sq = (RHO_BA * s.sum()) ** 2 + (1 - RHO_BA ** 2) * np.sum(s ** 2)
+    k_reduced = float(np.sqrt(max(k_sq, 0.0)))
+    return {
+        "scva": scva_df,
+        "K_reduced": k_reduced,
+        "K_reduced_cr": k_reduced / CRORE,
+        "K_full_if_DS": DS_BA_FULL * k_reduced,            # labelled: hint variant with DS = 0.65
+        "K_full_if_DS_cr": DS_BA_FULL * k_reduced / CRORE,
+    }
+
+
+# ================================================================== SA-CVA (delta-only)
+def _ir_bucket_capital(weighted: np.ndarray, rho: np.ndarray) -> float:
+    """K_b = sqrt(sum WS^2 + sum_{k != l} rho_kl * WS_k * WS_l)  with floor at 0 inside the sqrt."""
+    inner = float(weighted @ rho @ weighted)       # == sum WS_k * rho_kl * WS_l, including diag=1
+    return float(np.sqrt(max(inner, 0.0)))
+
+
+def sacva_ir_capital(ir_delta: pd.DataFrame) -> dict[str, Any]:
+    """SA-CVA interest-rate capital (delta-only). One bucket (INR, treated as specified currency).
+
+    ir_delta columns are the tenor labels '1y', '2y', '5y', '10y' (and 'parallel', 'sum_buckets'
+    which we drop). Returns K_IR in rupees along with the per-bucket contributions.
+    """
+    tenor_cols = [c for c in ir_delta.columns if c in RW_SACVA_IR_SPECIFIED]
+    s = ir_delta[tenor_cols].sum(axis=0).to_numpy()                 # book-wide sensitivities per tenor
+    rw = np.array([RW_SACVA_IR_SPECIFIED[c] for c in tenor_cols])
+    bump_scaling = 1.0 / 1e-4                                       # ir_delta is per 1 bp; RW is per unit yield
+    s_per_unit = s * bump_scaling
+    weighted = rw * s_per_unit
+    rho = RHO_SACVA_IR.loc[tenor_cols, tenor_cols].to_numpy(dtype=float)
+    k_b = _ir_bucket_capital(weighted, rho)                         # one bucket, so K_IR = K_b
+    return {
+        "K_IR": k_b,
+        "weighted_per_tenor": dict(zip(tenor_cols, weighted.tolist())),
+        "sensitivity_per_tenor_bp": dict(zip(tenor_cols, s.tolist())),
+    }
+
+
+def sacva_fx_capital(fx_delta: pd.Series) -> dict[str, Any]:
+    """SA-CVA FX capital (delta-only). Our only FX factor is USD/INR (one bucket, one risk factor).
+
+    fx_delta is in rupees per 1% move (one scalar per CP, summed across the book).
+    """
+    s_book = float(fx_delta.sum())
+    bump_scaling = 1.0 / 0.01                                       # delta per 1% -> per unit FX move
+    weighted = RW_SACVA_FX * (s_book * bump_scaling)                # WS = RW * sensitivity (per unit of FX)
+    k_fx = abs(weighted)                                            # one risk factor -> no correlation
+    return {"K_FX": k_fx, "weighted": weighted, "sensitivity_pct": s_book}
+
+
+def sacva_cs_capital(credit_delta: pd.DataFrame, per_cp: pd.DataFrame
+                     ) -> dict[str, Any]:
+    """SA-CVA counterparty credit-spread capital (delta-only).
+
+    `credit_delta` has one row per CP and one column per tenor (0.5y, 1y, 3y, 5y, 10y). Each CP is
+    its own bucket (MAR50 makes buckets at the obligor level). We weight each CP's tenor bucket by
+    the RW (IG / HY by rating), aggregate across tenors with rho=0.90, then across CPs with
+    gamma=0.5 inside the same rating group and gamma=0.1 across groups.
+    """
+    tenor_cols = list(credit_delta.columns)
+    rhos = RHO_SACVA_CS_TENOR * np.ones((len(tenor_cols), len(tenor_cols)))
+    np.fill_diagonal(rhos, 1.0)
+
+    k_per_cp: dict[str, float] = {}
+    ws_per_cp: dict[str, np.ndarray] = {}
+    group_of: dict[str, str] = {}
+    for cp_id, row in credit_delta.iterrows():
+        rec = per_cp.loc[cp_id]
+        rating_group = "IG" if rec["rating"] in IG_RATINGS else "HY"
+        rw_table = RW_SACVA_CS_IG if rating_group == "IG" else RW_SACVA_CS_HY
+        s_bp = row.to_numpy(dtype=float)                             # per 1 bp per tenor
+        s_per_unit = s_bp / 1e-4                                      # per unit yield
+        rw_vec = np.array([rw_table[c] for c in tenor_cols])
+        ws = rw_vec * s_per_unit
+        k_b = _ir_bucket_capital(ws, rhos)
+        k_per_cp[cp_id] = float(k_b)
+        ws_per_cp[cp_id] = ws
+        group_of[cp_id] = rating_group
+
+    # Across-bucket aggregation: K_CS = sqrt(sum K_b^2 + sum_{b != c} gamma_bc K_b K_c).
+    cps_order = list(k_per_cp.keys())
+    k_vec = np.array([k_per_cp[c] for c in cps_order])
+    n = len(cps_order)
+    gamma = np.zeros((n, n))
+    for i in range(n):
+        for j in range(n):
+            if i == j:
+                gamma[i, j] = 1.0
+            else:
+                gamma[i, j] = (GAMMA_SACVA_CS_SAME_GROUP if group_of[cps_order[i]] == group_of[cps_order[j]]
+                               else GAMMA_SACVA_CS_DIFF_GROUP)
+    inner = float(k_vec @ gamma @ k_vec)
+    k_cs = float(np.sqrt(max(inner, 0.0)))
+    return {"K_CS": k_cs, "K_per_cp": k_per_cp, "ws_per_cp": ws_per_cp}
+
+
+def sa_cva_capital(ir_delta: pd.DataFrame, fx_delta: pd.Series, credit_delta: pd.DataFrame,
+                   per_cp: pd.DataFrame, m_cva: float = M_CVA) -> dict[str, Any]:
+    """Combine the three risk classes: K_CVA = m_cva * sqrt(K_IR^2 + K_FX^2 + K_CS^2).
+
+    MAR50 includes equity/commodity/reference-credit risk classes too; we omit them because our
+    book has no such sensitivities (zero contribution). Returns rupees and crore side by side.
+    """
+    ir = sacva_ir_capital(ir_delta)
+    fx = sacva_fx_capital(fx_delta)
+    cs = sacva_cs_capital(credit_delta, per_cp)
+    k_cva = m_cva * float(np.sqrt(ir["K_IR"] ** 2 + fx["K_FX"] ** 2 + cs["K_CS"] ** 2))
+    return {
+        "K_CVA": k_cva,
+        "K_CVA_cr": k_cva / CRORE,
+        "K_IR_cr": ir["K_IR"] / CRORE,
+        "K_FX_cr": fx["K_FX"] / CRORE,
+        "K_CS_cr": cs["K_CS"] / CRORE,
+        "m_cva": m_cva,
+        "ir_detail": ir, "fx_detail": fx, "cs_detail": cs,
+    }
+
+
+# ================================================================== reporting
+def capital_summary(ba: dict[str, Any], sa: dict[str, Any]) -> pd.DataFrame:
+    """Side-by-side BA-CVA vs SA-CVA capital summary in crore (and the component K's for SA-CVA)."""
+    return pd.DataFrame({
+        "crore": [ba["K_reduced_cr"], ba["K_full_if_DS_cr"], sa["K_CVA_cr"],
+                  sa["K_IR_cr"], sa["K_FX_cr"], sa["K_CS_cr"]],
+    }, index=["BA-CVA K_reduced",
+              "BA-CVA K_reduced x DS=0.65 (hint variant)",
+              "SA-CVA K_CVA",
+              "  of which IR", "  of which FX", "  of which CS"])
+
+
+# ================================================================== MAR50 open questions
+# Numbers I used from MEMORY of MAR50; a reviewer should check against the live BIS text.
+MAR50_OPEN_QUESTIONS: tuple[str, ...] = (
+    "BA-CVA capital for the REDUCED version is K_reduced itself, with NO additional DS "
+    "multiplier. DS = 0.65 belongs to the FULL version's hedge recognition (MAR50.6). The "
+    "user hint said 'capital = DS * K_reduced'; we report both and label clearly.",
+    "SA-CVA m_CVA = 1.25 per MAR50.21. The user hint said 1. We use 1.25 by default.",
+    "INR as 'specified currency': the Basel text lists EUR, USD, GBP, AUD, JPY, SEK, CAD, and "
+    "'the home currency of the banking group'. For an INDIAN bank, INR is covered by the "
+    "home-currency footnote, so we treat INR with the 5 tenor buckets (1y, 2y, 5y, 10y, 30y) "
+    "and the specified-currency RWs. Verify against your supervisor's reading of MAR50.57.",
+    "BA-CVA sector risk weights: we use 0.5%/2% (sovereign), 1%/3% (local gov), 5%/12% "
+    "(financials), 3%/7% (basic materials / industrials / energy), 3%/8.5% (consumer), "
+    "2%/5.5% (technology/telecoms), 1.5%/5% (health care), 3%/12% (other). Verify against "
+    "MAR50.56 (July 2020 BIS text).",
+    "SA-CVA IR tenor RWs for specified currencies (MAR50.59): 1.59%, 1.33%, 1.06%, 1.06%, 1.06% "
+    "for 1/2/5/10/30y. Verify against the live BIS text; a bank's internal RW file is authoritative.",
+    "SA-CVA IR tenor correlations rho_kl (MAR50.60): I use 0.91/0.72/0.55/0.31, 0.87/0.72/0.45, "
+    "0.91/0.68, 0.83. Verify.",
+    "SA-CVA FX RW = 11% (MAR50.63), gamma across pairs = 60%. Verify.",
+    "SA-CVA counterparty credit-spread RW: I use 0.5% (IG) / 3% (HY) flat across tenors as a "
+    "simplification; MAR50.66-68 actually gives a sector x rating 2D table. Using the flat IG/HY "
+    "value is conservative for financials and understates for other IG. A production implementation "
+    "should use the full table.",
+    "SA-CVA counterparty credit-spread tenor correlation: I use flat 90% across the 5 tenors. "
+    "MAR50.69 gives a tenor-pair matrix.",
+    "SA-CVA across-CP correlation: 50% within the same IG/HY group, 10% across. MAR50.70 is more "
+    "granular (same CP = 100%; otherwise depends on sector and IG/HY).",
+    "Effective maturity M: we use notional-weighted remaining maturity across the trades in the "
+    "netting set, floored at 1y and capped at 5y. MAR50.8 says M is the one used for RWA; a bank "
+    "would use the Basel IMM formula on cashflows.",
+    "SA-CCR EAD is reused as-is in BA-CVA. MAR50.12 points to EAD as calculated under MAR32 "
+    "(standardised or IMM). Our SA-CCR output is already alpha x (RC + PFE) with alpha = 1.4; "
+    "ba_cva_reduced() uses it directly without a further multiplier.",
+)
