@@ -143,6 +143,18 @@ def test_engine_matches_direct_pipeline_at_market():
         cva_independent(p_main["EE_disc"].to_numpy(), sim["times"], lam, 0.6))
 
 
+def test_v_today_equals_per_trade_sum_at_t0(placeholder_sim, placeholder_metrics):
+    """Regression: compute_metrics['v_today'] must equal the sum of per-trade V(t=0) on the MC grid.
+
+    This is the invariant the compare script's double-count bug violated: a portfolio-level V today
+    that disagreed with the per-trade PV totals meant we were summing a column that already included
+    a TOTAL row. Enforce them to match to 1e-6 cr.
+    """
+    v_engine = placeholder_metrics["v_today"] / CRORE
+    v_sum = (placeholder_sim["values_all"][0] / CRORE).sum()
+    assert v_engine == pytest.approx(v_sum, abs=1e-6)
+
+
 def test_imm_eepe_equals_14_times_effective_epe(placeholder_metrics):
     main = placeholder_metrics["main_case"]
     ee = placeholder_metrics["profiles"][main]["EE"].to_numpy()

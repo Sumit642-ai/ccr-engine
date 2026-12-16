@@ -1,0 +1,12 @@
+{
+  "date": "2026-12-15",
+  "beta0": 6.6994,
+  "beta1": -1.0716,
+  "beta2": 5.3533,
+  "beta3": 2.2502,
+  "tau1": 20.0000,
+  "tau2": 1.6709,
+  "source": "CCIL ZCYC Parameters (end-of-day, from www.ccilindia.com)",
+  "units": "percent",
+  "compounding": "continuous"
+}

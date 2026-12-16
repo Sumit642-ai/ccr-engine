@@ -1,18 +1,33 @@
-"""Side-by-side table: Vasicek vs Hull-White for the current INR curve.
+"""Side-by-side table: Vasicek vs Hull-White on the SAME calibrated (a, sigma).
 
-Reports per trade: today's value, plus portfolio-level 10y yield vs market, peak EE, PFE95,
-EPE, CVA (independent, main case) and SA-CCR EAD. Run with:
-    python -m scripts.compare_rate_models
+Fair comparison recipe:
+  - Both models share the historical (a, sigma) in data/calibrated_params.json
+    (what a desk calibrating once would use for either).
+  - Vasicek: calibrated b, and r0 = today's 3-month zero yield from the CCIL curve
+    (so the two models agree on today's short rate, not on the historical placeholder).
+  - Hull-White: the CCIL ZCYC curve; r0 = f_M(0, 0) by construction.
+  - at_market book is struck off EACH model's own par rate, which is what a desk using
+    that model would do.
+
+Prints:
+  - the parameters actually used for each model, with source
+  - the trade list (fixed rate, spread, strike) under each model
+  - the CCIL zero curve at standard tenors
+  - per-swap reconciliation PV = N * A * sign * applied_spread for both models
+  - the portfolio comparison (V today, model 10y vs CCIL, peak EE, PFE95, EPE, CVA, SA-CCR EAD)
+
+Run with CCR_ALLOW_DEMO_CURVE=1 for dev, or drop in data/ccil_nss_YYYYMMDD.json for real.
 """
 from __future__ import annotations
 
-from dataclasses import replace
+import json
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 from src import config
-from src.config import CRORE, LGD, MPOR_YEARS, SPREAD_OVER_PAR, SimulationConfig
+from src.config import CRORE, LGD, SPREAD_OVER_PAR, SimulationConfig
 from src.curve import default_curve, describe_curve
 from src.engine import compute_metrics, run_simulation
 from src.rate_model import build_rate_model
@@ -21,53 +36,77 @@ from src.revalue import build_trades
 
 SCENARIO = "at_market"
 N_PATHS = 4000
+SEED = 42
 
 
-def _run(model_name: str) -> dict:
-    sim_cfg = SimulationConfig(n_paths=N_PATHS, rate_model=model_name)
-    sim = run_simulation(SCENARIO, r0=sim_cfg.r0, a=sim_cfg.a, b=sim_cfg.b, sigma=sim_cfg.sigma,
-                         spot=sim_cfg.spot, sigma_fx=sim_cfg.sigma_fx, r_usd=sim_cfg.r_usd,
-                         rho=sim_cfg.rho, n_paths=N_PATHS, seed=sim_cfg.seed, rate_model=model_name)
+# ------------------------------------------------------------------- parameter summary
+def _params_for(model_name: str, curve) -> dict:
+    """Return the actual (r0, a, b, sigma, spot, sigma_fx, r_usd, rho) each model will run with.
+
+    Same (a, sigma) for both (calibrated historical). Vasicek takes r0 from the curve's 3M zero so
+    the two models start from the same short rate; its b stays calibrated. Hull-White ignores r0
+    (uses f_M(0, 0) internally) but we report what we pass in for completeness.
+    """
+    r0_from_curve = float(curve.yield_at(0.25))
+    base = SimulationConfig()                        # pulls calibrated or placeholder defaults
+    return {
+        "r0":       r0_from_curve,
+        "a":        base.a,
+        "b":        base.b,
+        "sigma":    base.sigma,
+        "spot":     base.spot,
+        "sigma_fx": base.sigma_fx,
+        "r_usd":    base.r_usd,
+        "rho":      base.rho,
+        "rate_model": model_name,
+    }
+
+
+def _run(params: dict) -> dict:
+    sim = run_simulation(SCENARIO, r0=params["r0"], a=params["a"], b=params["b"], sigma=params["sigma"],
+                         spot=params["spot"], sigma_fx=params["sigma_fx"], r_usd=params["r_usd"],
+                         rho=params["rho"], n_paths=N_PATHS, seed=SEED,
+                         rate_model=params["rate_model"])
     metrics = compute_metrics(sim, use_collateral=True,
                               threshold=config.CSA["threshold"], mta=config.CSA["mta"],
                               mpor_bd=config.CSA["mpor_days"], credit_spread=config.CREDIT_SPREAD,
                               lgd=LGD, beta=0.0)
-    return {"sim": sim, "metrics": metrics}
+    return {"sim": sim, "metrics": metrics, "params": params}
 
 
-def _reconcile_swaps() -> pd.DataFrame:
-    """Per-swap reconciliation under each model: par rate, actual rate, spread, side, PV in crore.
-
-    This is the diagnostic that pinned the FX-strike bug: for swaps the PV at t=0 is exactly
-    N * A * sign * spread, so if the numbers line up here but the portfolio total doesn't, the bug
-    must be on the FX side.
-    """
+# ---------------------------------------------------------------- per-swap reconciliation
+def _reconcile_swaps(results: dict) -> pd.DataFrame:
+    """For each at_market swap under each model: PV from the N * A * applied_spread invariant."""
     rows = []
-    for model_name in ("vasicek", "hull_white"):
-        cfg = SimulationConfig(n_paths=1, rate_model=model_name)
-        trades = build_trades("at_market", cfg)
+    for name, r in results.items():
+        p = r["params"]
+        cfg = SimulationConfig(r0=p["r0"], a=p["a"], b=p["b"], sigma=p["sigma"], spot=p["spot"],
+                               sigma_fx=p["sigma_fx"], r_usd=p["r_usd"], rho=p["rho"],
+                               rate_model=p["rate_model"], n_paths=1)
+        trades = build_trades(SCENARIO, cfg)
         model = build_rate_model(cfg)
-        for tid, spread in SPREAD_OVER_PAR.items():
+        for tid in SPREAD_OVER_PAR:
             t = trades[tid]
             tau = 1.0 / int(t["freq"])
             n = int(round(t["maturity"] / tau))
             pay_times = tau * np.arange(1, n + 1)
             dfs = np.array([float(model.zcb(model.r0, 0.0, tp)) for tp in pay_times])
             annuity = tau * dfs.sum()
+            par = model.par_rate(t["maturity"])
+            applied_spread = t["fixed_rate"] - par                   # actually-applied, accounts for 6dp rounding
             sign = 1.0 if not t["pay_fixed"] else -1.0
-            pv_cr = t["notional"] * sign * spread * annuity / CRORE
-            rows.append({"Model": model_name, "Trade": tid,
-                         "Par rate (%)": model.par_rate(t["maturity"]) * 100,
+            pv_cr = t["notional"] * sign * applied_spread * annuity / CRORE
+            rows.append({"Model": name, "Trade": tid,
+                         "Par rate (%)": par * 100,
                          "Fixed rate (%)": t["fixed_rate"] * 100,
-                         "Spread (bp)": spread * 1e4,
+                         "Spread (bp)": applied_spread * 1e4,
                          "Side": "pay fixed" if t["pay_fixed"] else "receive fixed",
                          "PV (cr)": pv_cr})
     return pd.DataFrame(rows)
 
 
+# ---------------------------------------------------------------- banners
 def _curve_banner(curve, data_dir: Path) -> None:
-    """Report which file the curve was loaded from, its method, and zero rates at standard tenors."""
-    import json
     ccil = sorted(data_dir.glob("ccil_nss_[0-9]*.json"))
     yc = sorted(data_dir.glob("inr_curve_[0-9]*.csv"))
     if ccil:
@@ -76,7 +115,7 @@ def _curve_banner(curve, data_dir: Path) -> None:
     elif yc:
         src = f"Typed yield points: {yc[-1].name}"
     else:
-        src = "DEMO data/demo/ccil_nss_sample.json (not real CCIL data; add data/ccil_nss_YYYYMMDD.json)"
+        src = "DEMO data/demo/ccil_nss_sample.json (not real CCIL data)"
     print(f"Curve source: {src}")
     print(f"Method = {curve.method}; max fit error = {curve.max_error_bp():.2f} bp "
           "(0 when loaded directly from CCIL NSS params)")
@@ -89,68 +128,121 @@ def _curve_banner(curve, data_dir: Path) -> None:
     print()
 
 
+def _parameters_banner(results: dict) -> None:
+    """One table: parameters each model is using + where they came from."""
+    param_source = config.PARAM_SOURCE                               # "calibrated" or "placeholder"
+    rows = {}
+    for name, r in results.items():
+        p = r["params"]
+        rows[name] = {
+            "r0 (%)":        f"{p['r0']*100:.3f} (from CCIL curve 3M zero)",
+            "a":             f"{p['a']:.4f} ({param_source})",
+            "b (%)":         (f"{p['b']*100:.3f} ({param_source})" if name == "vasicek"
+                              else "n/a (curve-fitted)"),
+            "sigma":         f"{p['sigma']:.4f} ({param_source})",
+            "spot":          f"{p['spot']:.3f} ({param_source})",
+            "sigma_fx":      f"{p['sigma_fx']:.4f} ({param_source})",
+            "r_usd":         f"{p['r_usd']:.4f} (placeholder, flat)",
+            "rho":           f"{p['rho']:+.4f} ({param_source})",
+            "rate_model":    name,
+        }
+    df = pd.DataFrame(rows)
+    print("Parameters per model (same calibrated a/sigma; Vasicek r0 = curve 3M zero):")
+    print(df.to_string())
+    print()
+
+
+def _trade_list_banner(results: dict) -> None:
+    """Fixed rates, spreads, strikes each model actually priced."""
+    for name, r in results.items():
+        p = r["params"]
+        cfg = SimulationConfig(r0=p["r0"], a=p["a"], b=p["b"], sigma=p["sigma"], spot=p["spot"],
+                               sigma_fx=p["sigma_fx"], r_usd=p["r_usd"], rho=p["rho"],
+                               rate_model=p["rate_model"], n_paths=1)
+        trades = build_trades(SCENARIO, cfg)
+        print(f"Trades under {name} (at_market):")
+        for tid, t in trades.items():
+            if t["type"] == "IRS":
+                print(f"  {tid}: IRS {t['notional']/CRORE:.1f} cr, "
+                      f"fixed {t['fixed_rate']*100:.4f} %, {t['maturity']}y, "
+                      f"{'pay' if t['pay_fixed'] else 'receive'} fixed")
+            else:
+                print(f"  {tid}: FXFWD USD {t['notional_usd']/1e6:.1f} mn, "
+                      f"strike {t['strike']:.4f}, {t['maturity']}y, "
+                      f"{'buy' if t['buy_usd'] else 'sell'} USD")
+        print()
+
+
+# ---------------------------------------------------------------- main
 def main() -> None:
-    from src import config as _cfg
-    # No implicit demo fallback: default_curve() refuses demo files unless CCR_ALLOW_DEMO_CURVE=1.
-    # Run this script after dropping in data/ccil_nss_YYYYMMDD.json, or set that env var for a dev run.
     curve = default_curve()
     y10_market = float(curve.yield_at(10.0)) * 100
-    _curve_banner(curve, _cfg.DATA_DIR)
-    print("Per-swap reconciliation (at_market, PV = N * A * spread_sign):")
-    print(_reconcile_swaps().round(4).to_string(index=False, float_format=lambda x: f"{x:.4f}"))
-    print()
-    results = {name: _run(name) for name in ("vasicek", "hull_white")}
+    _curve_banner(curve, config.DATA_DIR)
 
-    # Per-trade V today
+    results = {name: _run(_params_for(name, curve)) for name in ("vasicek", "hull_white")}
+
+    _parameters_banner(results)
+    _trade_list_banner(results)
+
+    print("Per-swap reconciliation (at_market, PV = N * A * applied_spread, pay-fixed sign):")
+    recon = _reconcile_swaps(results)
+    print(recon.round(4).to_string(index=False, float_format=lambda x: f"{x:.4f}"))
+    print()
+
+    # Per-trade V today, taken from the MC pipeline (deterministic at t = 0, since all paths start equal)
     per_trade = {}
     for name, r in results.items():
-        tbl = r["metrics"]["trades_table"]
-        per_trade[name] = tbl["V today (cr)"].to_dict()
+        v0_cr = r["sim"]["values_all"][0] / CRORE                    # (n_trades,)
+        per_trade[name] = {tid: float(v0_cr[j]) for j, tid in enumerate(r["sim"]["ids"])}
     df_trades = pd.DataFrame(per_trade).round(4)
+    df_trades.loc["TOTAL (netted)"] = df_trades.sum()
     df_trades.index.name = "Trade"
 
-    # Portfolio-level
-    def row(key, fmt=lambda x: f"{x / CRORE:.3f} cr"):
-        return {name: fmt(r["metrics"][key][r["metrics"]["main_case"]] if isinstance(r["metrics"][key], dict)
-                          else r["metrics"][key]) for name, r in results.items()}
-    saccr_ead = {name: r["metrics"]["saccr_ead_margined"] / CRORE for name, r in results.items()}
+    # 10y yields
+    y10_models = {}
+    for name, r in results.items():
+        model = build_rate_model(SimulationConfig(**{k: r["params"][k] for k in (
+            "r0", "a", "b", "sigma", "spot", "sigma_fx", "r_usd", "rho", "rate_model")}, n_paths=1))
+        y10_models[name] = -np.log(float(model.zcb(model.r0, 0.0, 10.0))) / 10.0 * 100
 
-    portfolio = pd.DataFrame({
-        "V today (cr)":   {name: df_trades[name].sum() for name in results},
-        "Peak EE (cr)":   {name: r["metrics"]["peak_ee"][r["metrics"]["main_case"]] / CRORE for name, r in results.items()},
-        "Peak PFE95 (cr)":{name: r["metrics"]["peak_pfe95"][r["metrics"]["main_case"]] / CRORE for name, r in results.items()},
-        "EPE (cr)":       {name: r["metrics"]["epe"][r["metrics"]["main_case"]] / CRORE for name, r in results.items()},
-        "CVA (cr)":       {name: r["metrics"]["cva"][r["metrics"]["main_case"]] / CRORE for name, r in results.items()},
-        "SA-CCR EAD (cr)":saccr_ead,
-    }).T
-
-    # 10y: HW matches market by construction; Vasicek is yielded via its P(0, 10)
-    from src.rate_model import build_rate_model
-    sim_cfg_v = SimulationConfig(n_paths=1, rate_model="vasicek")
-    v_model = build_rate_model(sim_cfg_v)
-    # RateModel.zcb takes (rates_at_t, t, T): r(t), then start and end dates.
-    y10_vasicek = -np.log(v_model.zcb(sim_cfg_v.r0, 0.0, 10.0)) / 10.0 * 100
-    sim_cfg_h = SimulationConfig(n_paths=1, rate_model="hull_white")
-    h_model = build_rate_model(sim_cfg_h)
-    y10_hw = -np.log(float(h_model.zcb(h_model.r0, 0.0, 10.0))) / 10.0 * 100
-
-    print(f"Market 10y zero yield (curve):  {y10_market:.3f}%")
-    print(f"Vasicek model-implied 10y yield: {y10_vasicek:.3f}%")
-    print(f"Hull-White model-implied 10y yield: {y10_hw:.3f}%  (matches market exactly by fit)\n")
+    print(f"Market 10y zero yield (CCIL curve):  {y10_market:.3f}%")
+    for name, y in y10_models.items():
+        tag = "  (matches market exactly by fit)" if name == "hull_white" else ""
+        print(f"{name:>12s} model-implied 10y yield: {y:.3f}%{tag}")
+    print()
 
     print("Per-trade value today (crore, bank's view):")
     print(df_trades.to_string(float_format=lambda x: f"{x:.4f}"))
     print()
+
+    # Portfolio comparison. V today comes from the ENGINE's own number (= reconciliation total),
+    # not from summing df_trades (which would double-count the TOTAL row).
+    portfolio = pd.DataFrame({name: {
+        "V today (cr)":    r["metrics"]["v_today"] / CRORE,
+        "Peak EE (cr)":    r["metrics"]["peak_ee"][r["metrics"]["main_case"]] / CRORE,
+        "Peak PFE95 (cr)": r["metrics"]["peak_pfe95"][r["metrics"]["main_case"]] / CRORE,
+        "EPE (cr)":        r["metrics"]["epe"][r["metrics"]["main_case"]] / CRORE,
+        "CVA (cr)":        r["metrics"]["cva"][r["metrics"]["main_case"]] / CRORE,
+        "SA-CCR EAD (cr)": r["metrics"]["saccr_ead_margined"] / CRORE,
+    } for name, r in results.items()})
+
+    # Reconciliation guard: engine V today must equal the raw per-trade sum at t=0.
+    # (df_trades is rounded for display, so compare against the unrounded MC values_all[0] sum.)
+    for name, r in results.items():
+        v_engine_cr = r["metrics"]["v_today"] / CRORE
+        v_sum_cr = float(r["sim"]["values_all"][0].sum()) / CRORE
+        assert abs(v_engine_cr - v_sum_cr) < 1e-6, (
+            f"{name}: engine V today ({v_engine_cr:.6f}) != per-trade sum ({v_sum_cr:.6f})")
+
     print("Portfolio metrics (at_market book, collateralised, beta = 0):")
     print(portfolio.round(4).to_string(float_format=lambda x: f"{x:.4f}"))
 
     print(
-        "\nReading this: Hull-White reprices today's yield curve exactly, so the at-market book is "
-        "worth ~0 at t=0 and the model-implied 10y yield equals the FBIL/CCIL curve. Vasicek reverts "
-        "r0 towards a historical mean b, so its 10y yield drifts a few bp from the market, leaving a "
-        "small residual value on the at-par swaps. Exposure and CVA are not very different because "
-        "both models have similar sigma, but HW is the correct starting point before adding smile or "
-        "second-factor features in later upgrades."
+        "\nReading this: Hull-White reprices the whole CCIL curve exactly, so its model-implied 10y "
+        "yield equals the market's and its at_market book is worth N * A * spread. Vasicek shares the "
+        "same (a, sigma) and starts from the same 3M short rate, but drifts r towards its calibrated b, "
+        "so long-dated discount factors differ from the curve. T3 (10y pay-fixed) is where this shows "
+        "up most: HW's upward-sloping forwards mean larger expected floating payouts and a higher EE."
     )
 
 
