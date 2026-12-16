@@ -296,39 +296,37 @@ against the official BCBS text with the July 2020 targeted revisions):
   0.74 %, 0.74 %); FX RW cut by 50 % (5.5 % per pair). INR treated as a specified currency
   via the home-currency footnote.
 
-**Headline capital numbers at n_paths=500, seed=3** (CRN; capital is essentially path-count
-invariant beyond ~300 paths because the sensitivities use common random numbers; the only
-noisy input is the base CVA, not the capital formula):
+**Headline capital numbers at n_paths=3000, seed=3** (CRN; reproduce with
+`python -m scripts.capital_snapshot --n-paths 3000`):
 
 | Capital | Crore |
 |---|---|
 | BA-CVA reduced (DS × K_reduced) | 10.20 |
 |   pre-DS K_reduced | 15.69 |
-| SA-CVA K_CVA | ≈ 1.66 |
-|   of which IR | ≈ 1.59 |
-|   of which FX | ≈ 0.02 |
-|   of which CS | ≈ 0.48 |
+| SA-CVA K_CVA | 1.64 |
+|   of which IR | 1.56 |
+|   of which FX | 0.02 |
+|   of which CS | 0.48 |
 
 SA-CVA is lower than in v1.5 because the IR tenor RWs were cut by 30 %, the FX RW by 50 %
 and m_CVA was lowered from 1.25 to 1.0 (all 2020 targeted revisions).
 
-**MC standard error at n_paths=500, three seeds (3, 11, 42), CRN — MEASURED**
-(reproduce with `python -m scripts.capital_snapshot --n-paths 500`):
+**MC standard error at n_paths=3000, three seeds (3, 11, 42), CRN — MEASURED**
+(reproduce with `python -m scripts.capital_snapshot --n-paths 3000`):
 
 | Tenor | IR delta mean (cr/bp) | MC SE | SE / \|mean\| |
 |---|---|---|---|
-| 1y | +0.00035 | 0.00015 | 43 % |
-| 2y | −0.00598 | 0.00068 | 11 % |
-| 5y | −0.01010 | 0.00025 | 2.5 % |
-| 10y | +0.03326 | 0.00051 | 1.5 % |
+| 1y | +0.00044 | 0.00002 | 5.4 % |
+| 2y | −0.00584 | 0.00012 | 2.1 % |
+| 5y | −0.00960 | 0.00009 | 0.9 % |
+| 10y | +0.03335 | 0.00031 | 0.9 % |
 
-The dominant 10y bucket is measured to ~1.5 % relative accuracy with CRN at only 500 paths;
-small-mean buckets (1y) are noisy because the signal is near zero, not because CRN failed.
-FX delta book-wide: +0.0026 ± 0.00143 cr/+1 %. Credit-spread ladder is tight across every
-bucket. The script accepts `--n-paths 5000` for the richer run; on this Windows session the
-5000-path capital_snapshot runs into memory pressure from accumulated interpreter processes
-and did not complete in session, but the numbers scale as SE ∝ 1/√N with CRN, so at 5000
-paths the 10y relative SE drops to roughly 0.5 %.
+The dominant 10y bucket is measured to under 1 % relative accuracy with CRN at 3000 paths;
+the small-mean 1y bucket is still ~5 % because its signal is near zero. FX delta book-wide:
++0.00464 ± 0.00059 cr/+1 %. Credit-spread ladder is very tight at every bucket (all under
+2 % relative SE). SE scales as 1/√N with CRN, so a 5000-path run would push the 10y
+relative SE to ~0.7 %. The 3000-path snapshot completes in ~30 min on a laptop; the 5000-path
+option (`--n-paths 5000`) also exists and takes ~50 min.
 
 **Hedge views** (both shown on the app page and printed by `capital_snapshot`). Names are the
 cosmetic-fix from v1.5.2 so the NAME matches the sector (banks end in "Bank", NBFCs in
@@ -357,11 +355,10 @@ must GAIN when rates rise — that is a pay-fixed swap. Receive-fixed would comp
 not offset it.
 
 Sizing: `N = |delta| / (1 bp × annuity_per_unit)`, with
-`annuity_per_unit = tau × Σ P(0, t_i)` at semi-annual coupons. With a 10y bucket delta of
-+0.0333 cr/bp and the demo CCIL curve giving a 10y annuity around 7.4, the formula returns
-**N ≈ 45 cr pay-fixed 10y** (not the previously-reported 420 cr — a single-digit typo on my
-part in v1.5.2 README; the code and tests were correct). The `capital_snapshot` script now
-prints the annuity it used so the sizing is reproducible by hand.
+`annuity_per_unit = tau × Σ P(0, t_i)` at semi-annual coupons. At n_paths=3000 the 10y bucket
+delta of +0.03335 cr/bp and the demo CCIL curve's 10y annuity of **7.08** give
+**N = 46.94 cr pay-fixed 10y** (measured, printed by the script; not the v1.5.2 README's
+"420 cr" — that was a single-digit typo, the code and tests were always correct).
 
 The function returns a dict `{notional, annuity_per_unit, direction}`.
 
