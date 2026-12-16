@@ -153,18 +153,33 @@ def _make_csas(rng: np.random.Generator, counterparties: list[Counterparty]) -> 
     return out
 
 
-# -------------------------------------------- the original ABC Steel book (frozen as-is)
-def _abc_steel_trades() -> list[dict[str, Any]]:
-    """The original 5 trades (T1..T5) relabelled with CP01 as counterparty. Frozen."""
+# -------------------------------------------- the original ABC Steel book (at_market)
+def _abc_steel_trades(model, spot: float, r_usd: float) -> list[dict[str, Any]]:
+    """The 5 trades (T1..T5) relabelled with CP01 as counterparty, written AT MARKET off
+    today's rate model.
+
+    Notionals, maturities, sides and payment frequency are frozen from config.TRADES; the FIXED
+    RATE for each IRS is `par(model) + SPREAD_OVER_PAR[tid]`, and each FX forward's STRIKE is the
+    no-arbitrage forward `S * exp(-r_usd T) / P_inr(0, T)` under the same model. This matches what
+    src.revalue.build_trades('at_market', cfg) produces, so ABC Steel in the multi-CP engine is
+    priced consistently with the single-CP at_market book (V today ~ -0.345 cr under HW+CCIL).
+    """
+    import math
     out = []
     for tid, t in config.TRADES.items():
         row: dict[str, Any] = {"trade_id": f"CP01_{tid}", "cp_id": "CP01", "type": t["type"]}
         if t["type"] == "IRS":
-            row.update(notional_cr=t["notional"] / CRORE, fixed_rate_pct=t["fixed_rate"] * 100,
+            spread = config.SPREAD_OVER_PAR.get(tid, 0.0)
+            fixed_rate = float(model.par_rate(t["maturity"], freq=int(t["freq"]))) + spread
+            row.update(notional_cr=t["notional"] / CRORE,
+                       fixed_rate_pct=round(fixed_rate * 100, 4),
                        maturity=float(t["maturity"]), pay_fixed=bool(t["pay_fixed"]),
                        freq=int(t["freq"]))
         else:
-            row.update(notional_usd_mn=t["notional_usd"] / 1e6, strike=float(t["strike"]),
+            # Fair forward under the active rate model (matches build_trades('at_market')).
+            p_inr = float(model.zcb(model.r0, 0.0, float(t["maturity"])))
+            strike = round(spot * math.exp(-r_usd * float(t["maturity"])) / p_inr, 2)
+            row.update(notional_usd_mn=t["notional_usd"] / 1e6, strike=strike,
                        maturity=float(t["maturity"]), buy_usd=bool(t["buy_usd"]))
         out.append(row)
     return out
@@ -213,7 +228,7 @@ def _make_trades(rng: np.random.Generator, counterparties: list[Counterparty], *
                  target_total: int, legacy_share: float, model, spot: float, r_usd: float
                  ) -> list[dict[str, Any]]:
     """Return ~target_total trades spread across CPs. CP01 always holds the original 5."""
-    trades: list[dict[str, Any]] = list(_abc_steel_trades())
+    trades: list[dict[str, Any]] = list(_abc_steel_trades(model, spot, r_usd))
     remaining = target_total - len(trades)
     # Deal counts drawn from a Dirichlet to get a fat tail: most CPs have <20 trades, a few have 40+.
     weights = rng.dirichlet(np.ones(len(counterparties) - 1) * 1.4)

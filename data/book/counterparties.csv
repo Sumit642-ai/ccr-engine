@@ -1,21 +1,21 @@
 cp_id,name,sector,rating,credit_spread_bp,recovery
 CP01,ABC Steel,large corporate,BBB,250,0.4
-CP02,Vexora Bank,bank,AAA,40,0.4
-CP03,Wyntari Shipping,large corporate,AAA,40,0.4
-CP04,Qorbit NBFC,bank,AA,80,0.4
-CP05,Krellix Realty,large corporate,BBB,250,0.4
-CP06,Jundor Power,large corporate,A,140,0.4
-CP07,Plixor Agro,large corporate,AA,80,0.4
-CP08,Trenbar Bank,bank,AAA,40,0.4
-CP09,Yorellix Foods,large corporate,AA,80,0.4
-CP10,Umbron Marine,NBFC,AAA,40,0.4
-CP11,Zephyra Trading,mid corporate,A,140,0.4
-CP12,Alphard Capital,NBFC,BBB,250,0.4
-CP13,Crispol Credit,large corporate,BBB,250,0.4
-CP14,Lyntra Paper,large corporate,BBB,250,0.4
-CP15,Jorwell Logistics,bank,AA,80,0.4
-CP16,Indrax Pharma,large corporate,BBB,250,0.4
-CP17,Brintax Textiles,NBFC,A,140,0.4
-CP18,Qorvix Electronics,bank,AA,80,0.4
-CP19,Himbra Autos,NBFC,AA,80,0.4
-CP20,Rhomul Hotels,mid corporate,BBB,250,0.4
+CP02,Qorvix Electronics,bank,AAA,40,0.4
+CP03,Krellix Realty,large corporate,AAA,40,0.4
+CP04,Zylphon Credit,bank,AA,80,0.4
+CP05,Lyntra Paper,large corporate,BBB,250,0.4
+CP06,Qorbit NBFC,large corporate,A,140,0.4
+CP07,Jorwell Logistics,large corporate,AA,80,0.4
+CP08,Crispol Credit,bank,AAA,40,0.4
+CP09,Himbra Autos,large corporate,AA,80,0.4
+CP10,Rhomul Hotels,NBFC,AAA,40,0.4
+CP11,Oryllix Energy,mid corporate,A,140,0.4
+CP12,Penthar Dairies,NBFC,BBB,250,0.4
+CP13,Ulthera Infra,large corporate,BBB,250,0.4
+CP14,Zephyra Trading,large corporate,BBB,250,0.4
+CP15,Yorellix Foods,bank,AA,80,0.4
+CP16,Trenbar Bank,large corporate,BBB,250,0.4
+CP17,Vexora Bank,NBFC,A,140,0.4
+CP18,Indrax Pharma,bank,AA,80,0.4
+CP19,Plixor Agro,NBFC,AA,80,0.4
+CP20,Brintax Textiles,mid corporate,BBB,250,0.4

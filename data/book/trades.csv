@@ -1,9 +1,9 @@
 trade_id,cp_id,type,notional_cr,fixed_rate_pct,maturity,pay_fixed,freq,notional_usd_mn,strike,buy_usd
-CP01_T1,CP01,IRS,100.0,7.000000000000001,5.0,True,2.0,,,
-CP01_T2,CP01,IRS,50.0,7.199999999999999,3.0,False,2.0,,,
-CP01_T3,CP01,IRS,75.0,7.3,10.0,True,2.0,,,
-CP01_T4,CP01,FXFWD,,,1.0,,,10.0,93.45,True
-CP01_T5,CP01,FXFWD,,,2.0,,,5.0,94.49,False
+CP01_T1,CP01,IRS,100.0,6.8871,5.0,True,2.0,,,
+CP01_T2,CP01,IRS,50.0,6.912,3.0,False,2.0,,,
+CP01_T3,CP01,IRS,75.0,7.4255,10.0,True,2.0,,,
+CP01_T4,CP01,FXFWD,,,1.0,,,10.0,94.04,True
+CP01_T5,CP01,FXFWD,,,2.0,,,5.0,96.31,False
 CP02_T001,CP02,IRS,78.99,6.8086,2.0,True,2.0,,,
 CP02_T002,CP02,IRS,61.59,7.5339,10.0,True,2.0,,,
 CP02_T003,CP02,IRS,180.34,7.0043,7.0,False,2.0,,,
