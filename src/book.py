@@ -60,14 +60,37 @@ SECTOR_CSA_WEIGHTS: dict[str, dict[str, float]] = {
 # A pool of OBVIOUSLY FICTIONAL names so the book has texture without any resemblance to
 # real companies. ABC Steel is kept (hand-chosen anchor for the single-vs-multi-CP check).
 CP_NAME_POOL: tuple[str, ...] = (
-    "ABC Steel", "Vexora Bank", "Wyntari Shipping", "Qorbit NBFC", "Krellix Realty",
-    "Jundor Power", "Plixor Agro", "Trenbar Bank", "Yorellix Foods", "Umbron Marine",
-    "Zephyra Trading", "Alphard Capital", "Crispol Credit", "Lyntra Paper",
+    # Names chosen so the SECTOR is derivable from the name (banks end in Bank, NBFCs end in
+    # Finance/Credit, corporates have company-style names). The generator still picks sectors
+    # by sector weights, so a renaming step (`_align_name_to_sector`) rewrites the ending.
+    "ABC Steel", "Vexora Finance", "Wyntari Shipping", "Qorbit Metals", "Krellix Realty",
+    "Jundor Power", "Plixor Agro", "Trenbar Holdings", "Yorellix Foods", "Umbron Marine",
+    "Zephyra Trading", "Alphard Capital", "Crispol Bank", "Lyntra Paper",
     "Jorwell Logistics", "Indrax Pharma", "Brintax Textiles", "Qorvix Electronics",
     "Himbra Autos", "Rhomul Hotels", "Blixor Metals", "Drenval Chemicals",
     "Oryllix Energy", "Penthar Dairies", "Skorvan Minerals", "Ulthera Infra",
-    "Zylphon Credit", "Marvex Logistics",
+    "Zylphon Bank", "Marvex Logistics",
 )
+
+
+def _align_name_to_sector(name: str, sector: str) -> str:
+    """Rewrite a name's suffix so it matches the sector it got assigned to.
+
+    Keeps the pool compact: generator picks a stem + a sector; this function makes sure the
+    name's last word matches (banks -> ... Bank, NBFCs -> ... Finance, else keep the pool's
+    original suffix).
+    """
+    bank_suffixes = ("Bank", "Credit")
+    nbfc_suffixes = ("Finance", "NBFC", "Credit")
+    stem = name.rsplit(" ", 1)[0] if " " in name else name
+    last = name.rsplit(" ", 1)[1] if " " in name else ""
+    if sector == "bank" and last not in bank_suffixes:
+        return f"{stem} Bank"
+    if sector == "NBFC" and last not in nbfc_suffixes:
+        return f"{stem} Finance"
+    if sector in ("large corporate", "mid corporate") and last in ("Bank",):
+        return f"{stem} Holdings"
+    return name
 
 
 # -------------------------------------------------------------------- data classes
@@ -126,7 +149,8 @@ def _make_counterparties(rng: np.random.Generator, n: int) -> list[Counterparty]
             sector = _pick(rng, {"bank": 0.25, "NBFC": 0.20, "large corporate": 0.30, "mid corporate": 0.25})
             rating = _rating_for_sector(rng, sector)
         spread = RATING_SPREAD_BP[rating] / 10_000.0
-        out.append(Counterparty(id=cp_id, name=name, sector=sector, rating=rating, credit_spread=spread))
+        aligned = _align_name_to_sector(name, sector)
+        out.append(Counterparty(id=cp_id, name=aligned, sector=sector, rating=rating, credit_spread=spread))
     return out
 
 

@@ -320,6 +320,42 @@ def sa_cva_capital(ir_delta: pd.DataFrame, fx_delta: pd.Series, credit_delta: pd
 
 
 # ================================================================== reporting
+def per_cp_hedge_table(per_cp: pd.DataFrame, ba: dict[str, Any], csas: pd.DataFrame
+                       ) -> pd.DataFrame:
+    """One row per counterparty: name, sector, rating, CSA kind, CVA, CS01, CS01/CVA, SCVA, EAD.
+
+    This is the full picture that the top-5 lists summarise. CS01 here is computed from the
+    COLLATERALISED discounted EE (same EE as the CVA number on the same row), not from SA-CCR
+    EAD; the ratio CS01/CVA scales inversely with the credit spread (credit-triangle), so a
+    low-spread CP can top CS01 even with modest CVA.
+    """
+    csa_map = csas.set_index("cp_id")["kind"]
+    out = per_cp[["name", "sector", "rating", "cva_cr", "cs01_rupees_per_bp",
+                   "saccr_ead_cr"]].copy()
+    out["csa_kind"] = csa_map.reindex(out.index).values
+    out["SCVA_cr"] = ba["scva"]["SCVA_cr"].reindex(out.index)
+    out["CS01_over_CVA"] = out["cs01_rupees_per_bp"] / (out["cva_cr"] * CRORE + 1e-12)
+    return out[["name", "sector", "rating", "csa_kind", "cva_cr", "cs01_rupees_per_bp",
+                "CS01_over_CVA", "SCVA_cr", "saccr_ead_cr"]].sort_values("cva_cr", ascending=False)
+
+
+def swap_notional_to_offset_delta(ir_delta_rupees_per_bp: float, par_rate: float,
+                                    maturity: float, discount_factors: np.ndarray,
+                                    freq: int = 2) -> float:
+    """Swap NOTIONAL needed so a 1 bp shift at `maturity` moves P&L by -delta (offset).
+
+    The receive-fix leg of a pay-fixed swap has P&L sensitivity of ~ N * tau * sum P(0,t_i) per
+    1 bp of fixed rate, i.e. the annuity. To hedge a CVA delta of +D rupees per 1 bp, you need
+    a swap whose annuity * 1 bp = D, so N = D / (1e-4 * annuity_per_unit_notional).
+    """
+    tau = 1.0 / freq
+    n_pay = int(round(maturity * freq))
+    annuity_unit = tau * float(np.sum(discount_factors[:n_pay]))      # N=1 annuity
+    if annuity_unit <= 0:
+        return float("nan")
+    return float(ir_delta_rupees_per_bp / (1e-4 * annuity_unit))
+
+
 def hedge_views(per_cp: pd.DataFrame, ba: dict[str, Any], ir_delta: pd.DataFrame,
                 top_n: int = 5) -> dict[str, pd.DataFrame]:
     """Two hedge recommendations side by side.

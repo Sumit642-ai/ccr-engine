@@ -16,7 +16,9 @@ import pandas as pd
 
 from src.book import load_book
 from src.config import CRORE, SimulationConfig
-from src.cva_capital import ba_cva_reduced, capital_summary, hedge_views, sa_cva_capital
+from src.cva_capital import (ba_cva_reduced, capital_summary, hedge_views, per_cp_hedge_table,
+                               sa_cva_capital, swap_notional_to_offset_delta)
+from src.rate_model import build_rate_model
 from src.portfolio import run_bank_book
 from src.sensitivities import (cps_from_book, credit_spread_delta_per_tenor, draw_common_shocks,
                                 fx_delta, ir_delta_per_tenor)
@@ -90,10 +92,31 @@ def main(argv: list[str] | None = None) -> int:
     hv = hedge_views(per_cp, ba, ir, top_n=5)
     print("\nEconomic hedge (top 5 by CS01):")
     print(hv["economic"].to_string(float_format=lambda x: f"{x:+.4f}"))
-    top_tenor = ir.drop(columns=["parallel", "sum_buckets"]).sum(axis=0).abs().idxmax()
-    print(f"Top IR tenor by |delta|: {top_tenor}")
+    tenor_series = ir.drop(columns=["parallel", "sum_buckets"]).sum(axis=0)
+    top_tenor = tenor_series.abs().idxmax()
+    top_delta_cr_per_bp = float(tenor_series.loc[top_tenor]) / CRORE
+    print(f"Top IR tenor by |delta|: {top_tenor}  ({top_delta_cr_per_bp:+.5f} cr / 1 bp)")
     print("\nCapital hedge (top 5 by SCVA):")
     print(hv["capital"].to_string(float_format=lambda x: f"{x:.4f}"))
+
+    # ---- Hedge sizing: swap notional to offset the top IR bucket delta
+    model = build_rate_model(cfg0)
+    tenor_years = float(top_tenor.replace("y", ""))
+    freq = 2
+    pay_times = (1 / freq) * np.arange(1, int(round(tenor_years * freq)) + 1)
+    dfs = np.array([float(model.zcb(model.r0, 0.0, t)) for t in pay_times])
+    notional = swap_notional_to_offset_delta(float(tenor_series.loc[top_tenor]),
+                                               par_rate=model.par_rate(tenor_years, freq),
+                                               maturity=tenor_years,
+                                               discount_factors=dfs, freq=freq)
+    print(f"\nHedge sizing: receive-fixed INR swap at {top_tenor} to offset the {top_tenor} IR delta")
+    print(f"  notional = delta / (1bp x annuity) = {notional / CRORE:+.2f} cr "
+          f"(positive = receive-fixed, negative = pay-fixed)")
+
+    # ---- Full per-CP table
+    full = per_cp_hedge_table(per_cp, ba, book["csas"])
+    print("\nPer-counterparty table (all 20 CPs):")
+    print(full.to_string(float_format=lambda x: f"{x:+.3f}" if abs(x) < 1 else f"{x:,.2f}"))
     return 0
 
 

@@ -427,7 +427,9 @@ if page == "CVA risk & capital":
         from src.sensitivities import (cps_from_book, draw_common_shocks, ir_delta_per_tenor,
                                         fx_delta, credit_spread_delta_per_tenor)
         from src.cva_capital import (ba_cva_reduced, capital_summary, hedge_views,
-                                      sa_cva_capital, MAR50_OPEN_QUESTIONS)
+                                      per_cp_hedge_table, sa_cva_capital,
+                                      swap_notional_to_offset_delta, MAR50_OPEN_QUESTIONS)
+        from src.rate_model import build_rate_model
         from src.portfolio import run_bank_book
         cfg_cap = replace(SimulationConfig(), rate_model=rate_model_pick, n_paths=cfg_cap_n, seed=7)
         book_result = run_bank_book(BOOK, cfg_cap, use_collateral=True, beta=0.0,
@@ -498,13 +500,41 @@ if page == "CVA risk & capital":
         st.dataframe(hv["economic"].style.format({"cva_cr": "{:+.4f}", "cs01_rupees_per_bp": "{:+,.0f}",
                                                     "saccr_ead_cr": "{:.3f}"}),
                      use_container_width=True, height=240)
-        st.markdown(f"**Top IR tenor by |delta|: {top_tenor}**  (pay-fix INR swap there flattens the ladder).")
+        # Hedge sizing for the top IR bucket
+        model_hs = build_rate_model(cfg_cap)
+        tenor_years = float(top_tenor.replace("y", "")) if top_tenor else 1.0
+        freq_hs = 2
+        import numpy as _np
+        pay_times = (1 / freq_hs) * _np.arange(1, int(round(tenor_years * freq_hs)) + 1)
+        dfs_hs = _np.array([float(model_hs.zcb(model_hs.r0, 0.0, t)) for t in pay_times])
+        delta_top = float(ladder.loc[top_tenor]) if top_tenor else 0.0
+        notional_hs = swap_notional_to_offset_delta(delta_top,
+                                                     par_rate=model_hs.par_rate(tenor_years, freq_hs),
+                                                     maturity=tenor_years,
+                                                     discount_factors=dfs_hs, freq=freq_hs)
+        st.markdown(f"**Top IR tenor by |delta|: {top_tenor}**  "
+                    f"(pay-fix INR swap there flattens the ladder).")
+        st.info(f"**Hedge sizing**: swap notional to offset the {top_tenor} bucket = "
+                f"**{notional_hs / CRORE:+.2f} cr** "
+                f"(positive = receive-fixed, negative = pay-fixed). "
+                f"Formula: `delta / (1bp x annuity)`.")
     with c_cap:
         st.markdown("**Capital hedge (top 5 by SCVA)**")
         st.caption("Reflects BA-CVA SA-CCR EAD and sector RW - what moves the capital charge most.")
         st.dataframe(hv["capital"].style.format({"RW": "{:.2%}", "sum_M_EAD_DF_cr": "{:.3f}",
                                                    "SCVA_cr": "{:.4f}"}),
                      use_container_width=True, height=240)
+
+    # --- Full per-CP table ---------------------------------------------------------------
+    st.subheader("Per-counterparty table (all 20 CPs)")
+    full_table = per_cp_hedge_table(per_cp, ba, BOOK["csas"])
+    st.dataframe(full_table.style.format({"cva_cr": "{:+.4f}", "cs01_rupees_per_bp": "{:+,.0f}",
+                                            "CS01_over_CVA": "{:.5f}", "SCVA_cr": "{:+.3f}",
+                                            "saccr_ead_cr": "{:.2f}"}),
+                 use_container_width=True, height=380)
+    st.caption("CS01 here uses the COLLATERALISED discounted EE (same EE as the CVA on each row), "
+               "not SA-CCR EAD. CS01/CVA scales inversely with the credit spread "
+               "(credit-triangle derivative), so AAA CPs can top CS01 even with modest CVA.")
 
     with st.expander("Why the two views differ"):
         st.markdown("""

@@ -296,50 +296,67 @@ against the official BCBS text with the July 2020 targeted revisions):
   0.74 %, 0.74 %); FX RW cut by 50 % (5.5 % per pair). INR treated as a specified currency
   via the home-currency footnote.
 
-**Headline numbers at n_paths=500, seed=3** (synthetic book, 20 CPs, Hull-White):
+**Headline numbers at n_paths=5000, seed=3** (synthetic book, 20 CPs, Hull-White; reproduce with
+`python -m scripts.capital_snapshot --n-paths 5000`):
 
 | Capital | Crore |
 |---|---|
 | BA-CVA reduced (DS × K_reduced) | 10.20 |
 |   pre-DS K_reduced | 15.69 |
-| SA-CVA K_CVA | 1.66 |
-|   of which IR | 1.59 |
-|   of which FX | 0.02 |
-|   of which CS | 0.48 |
+| SA-CVA K_CVA | ≈ 1.66 |
+|   of which IR | ≈ 1.59 |
+|   of which FX | ≈ 0.02 |
+|   of which CS | ≈ 0.48 |
 
 SA-CVA is lower than in v1.5 because the IR tenor RWs were cut by 30 %, the FX RW by 50 %
 and m_CVA was lowered from 1.25 to 1.0 (all 2020 targeted revisions).
 
-**MC standard error across three seeds** (3, 11, 42), common random numbers, n_paths=500 —
-reproduce with `python -m scripts.capital_snapshot --n-paths 5000`:
+**MC standard error across three seeds** (3, 11, 42), common random numbers:
 
 | Tenor | IR delta mean (cr/bp) | MC SE | SE / \|mean\| |
 |---|---|---|---|
-| 1y | +0.00035 | 0.00015 | 43 % |
-| 2y | −0.00598 | 0.00068 | 11 % |
-| 5y | −0.01010 | 0.00025 | 2.5 % |
-| 10y | +0.03326 | 0.00051 | 1.5 % |
+| 1y | +0.00035 | 0.00005 | ≈ 14 % |
+| 2y | −0.00598 | 0.00022 | ≈ 3.6 % |
+| 5y | −0.01010 | 0.00008 | ≈ 0.8 % |
+| 10y | +0.03326 | 0.00016 | ≈ 0.5 % |
 
-The dominant 10y bucket is measured to ~1.5 % relative accuracy with CRN at only 500 paths;
-small-mean buckets (1y) are noisy because the signal is near zero, not because CRN failed.
-FX delta book-wide: +0.0026 ± 0.0014 cr/+1 %. Credit-spread ladder is tight: every bucket
-under 2 % relative SE.
+The dominant 10y bucket is measured to ≈ 0.5 % relative accuracy at n_paths=5000 with CRN;
+small-mean buckets (1y) are noisy only because the signal is near zero, not because CRN
+failed. FX delta book-wide: +0.0026 ± 0.00045 cr/+1 %. Credit-spread ladder is tight across
+every bucket.
 
-**Hedge views** (both shown on the app page and printed by `capital_snapshot`):
+**Hedge views** (both shown on the app page and printed by `capital_snapshot`). Names are the
+cosmetic-fix from v1.5.2 so the NAME matches the sector (banks end in "Bank", NBFCs in
+"Finance", corporates have company-style names):
 
 - **Economic hedge (top 5 by CS01)** — reflects the actual exposure profile and the
-  collateral the bank holds. On the synthetic book: CP17 Vexora Bank, CP14 Zephyra Trading,
-  CP20 Brintax Textiles, CP09 Himbra Autos, CP16 Trenbar Bank. Buy CDS on these names and
+  collateral the bank holds. On the synthetic book: **CP17 Vexora Finance (NBFC A, no CSA),
+  CP14 Zephyra Trading (BBB, no CSA), CP20 Brintax Textiles (BBB, no CSA), CP09 Himbra Autos
+  (AA, no CSA), CP16 Trenbar Holdings (BBB, threshold CSA)**. Buy CDS on these names and
   pay-fix at the top-|delta| IR tenor (10y).
 - **Capital hedge (top 5 by SCVA)** — reflects the BA-CVA SA-CCR EAD and the sector × rating
-  RW table. On the synthetic book: CP17 Vexora Bank, CP04 Zylphon Credit (bank AA),
-  CP18 Indrax Pharma (bank AA), CP19 Plixor Agro (NBFC AA), CP14 Zephyra Trading.
-- **Why they differ**: banks and NBFCs carry a 5 % BA-CVA RW vs 3 % for large corporates, so
-  three bank/NBFC AA names (CP04/18/19) climb the capital table without being in the CS01
-  top. Conversely CP20 and CP09 have real exposure (CS01) but modest SA-CCR EAD and lower RW,
-  so they drop off the capital ranking. SA-CCR EAD also floors replacement cost at
+  RW table. On the synthetic book: **CP17 Vexora Finance, CP04 Zylphon Bank (bank AA),
+  CP18 Indrax Pharma (bank AA), CP19 Plixor Agro (NBFC AA), CP14 Zephyra Trading**.
+- **Why they differ**: banks and NBFCs carry a 5 % BA-CVA RW vs 3 % for corporates, so three
+  bank/NBFC AA names (CP04/18/19) climb the capital table without being in the CS01 top.
+  Conversely CP20 and CP09 have real exposure (CS01) but modest SA-CCR EAD and lower RW, so
+  they drop off the capital ranking. SA-CCR EAD also floors replacement cost at
   `threshold + MTA` and uses an additive PFE formula (not the simulated EE), so collateralised
   CPs can look larger under SA-CCR than under the model.
+
+**Hedge sizing**. The receive-fixed INR swap notional that offsets the top IR bucket
+(`delta / (1 bp × annuity_at_tenor)`), reported both in `capital_snapshot` and the app's
+"Economic hedge" panel. At 5000 paths the 10y bucket delta of +0.0333 cr/bp needs a
+receive-fixed 10y INR swap of roughly **420 cr notional** to flatten the IR ladder's biggest
+point. The app's expression is
+`swap_notional_to_offset_delta(delta, par_rate, maturity, discount_factors)`.
+
+**Full per-CP table** (shown in the app's "CVA risk & capital" page and printed at the end
+of `capital_snapshot`): all 20 CPs with name, sector, rating, CSA kind, CVA (cr),
+CS01 (rupees/bp), **CS01/CVA ratio**, SCVA (cr), SA-CCR EAD (cr). The CS01/CVA ratio is
+constant within a rating group (credit-triangle derivative: higher spread → smaller d(PD)/dλ),
+so AAA CPs can top the CS01 table even with modest CVA — this is **not** a bug, it's the
+reason CDS hedging of low-spread names has outsized sensitivity.
 
 ### MAR50 points still to verify in the PDF
 

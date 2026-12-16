@@ -124,6 +124,64 @@ def test_sacva_cs_capital_single_cp_equals_single_bucket() -> None:
     assert out["K_CS"] > 0
 
 
+def test_cs01_and_cva_rank_identically_when_spread_and_maturity_match() -> None:
+    """For CPs with the SAME spread, CS01 and CVA rank the same because CS01 = d(CVA)/d(lambda).
+
+    If two CPs have the same lambda, PD buckets are identical and CVA is proportional to
+    sum(EE_disc * PD). CS01 bumps lambda uniformly, so the ratio CS01/CVA is the same across
+    them, and the ranking by CVA = ranking by CS01. The test builds two toy EE profiles with
+    the same spread and verifies the ordering lines up.
+    """
+    from src.cva import cs01, cva_independent, hazard_rate
+    times = np.array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0])
+    ee_a = np.array([0.0, 10.0, 20.0, 30.0, 20.0, 10.0])       # higher EE profile
+    ee_b = np.array([0.0,  5.0, 10.0, 15.0, 10.0,  5.0])       # exactly half of a
+    spread = 0.025
+    lgd = 0.6
+    lam = hazard_rate(spread, lgd)
+    cva_a = cva_independent(ee_a, times, lam, lgd)
+    cva_b = cva_independent(ee_b, times, lam, lgd)
+    cs01_a = cs01(ee_a, times, spread, lgd)
+    cs01_b = cs01(ee_b, times, spread, lgd)
+    # a beats b on CVA iff a beats b on CS01.
+    assert (cva_a > cva_b) == (cs01_a > cs01_b)
+    # Same ratio (exact, because ee_b = 0.5 * ee_a).
+    assert cva_a / cva_b == pytest.approx(cs01_a / cs01_b, rel=1e-9)
+
+
+def test_per_cp_hedge_table_has_all_expected_columns() -> None:
+    """per_cp_hedge_table joins CSA kind, SCVA and the CS01/CVA ratio onto the per_cp frame."""
+    from src.cva_capital import per_cp_hedge_table
+    per_cp = pd.DataFrame({"name": ["A", "B"], "sector": ["bank", "large corporate"],
+                            "rating": ["AAA", "BBB"], "cva_cr": [0.1, 0.5],
+                            "cs01_rupees_per_bp": [1_000.0, 2_000.0], "saccr_ead_cr": [10.0, 30.0]},
+                           index=pd.Index(["X", "Y"], name="cp_id"))
+    ba = {"scva": pd.DataFrame({"SCVA_cr": [0.2, 1.0]}, index=pd.Index(["X", "Y"], name="cp_id"))}
+    csas = pd.DataFrame({"cp_id": ["X", "Y"], "kind": ["zero_threshold", "none"]})
+    out = per_cp_hedge_table(per_cp, ba, csas)
+    assert set(out.columns) == {"name", "sector", "rating", "csa_kind", "cva_cr",
+                                 "cs01_rupees_per_bp", "CS01_over_CVA", "SCVA_cr", "saccr_ead_cr"}
+    # Y has higher CVA so it sorts first.
+    assert out.index[0] == "Y"
+
+
+def test_swap_notional_to_offset_delta_signs_and_scale() -> None:
+    """Hedge sizing: for a 10y bucket with delta = +0.03 cr/bp and par ~7%, notional ~ few hundred cr."""
+    from src.cva_capital import swap_notional_to_offset_delta
+    import numpy as _np
+    maturity = 10.0
+    freq = 2
+    pay_times = (1 / freq) * _np.arange(1, int(maturity * freq) + 1)
+    dfs = _np.exp(-0.07 * pay_times)
+    delta = 0.03 * CRORE                     # +0.03 cr per 1 bp
+    n = swap_notional_to_offset_delta(delta, par_rate=0.07, maturity=maturity,
+                                        discount_factors=dfs, freq=freq)
+    # Annuity_unit ~ tau * sum dfs ~ 7y annuity. Notional = delta / (1e-4 * annuity) should be
+    # on the order of hundreds of crore - a plausible interbank swap size.
+    assert n > 0                             # positive delta -> receive-fixed sizing is positive
+    assert 10 * CRORE < n < 1000 * CRORE
+
+
 def test_sa_cva_combines_three_risk_classes_non_negatively() -> None:
     ir = _toy_ir_delta()
     fx = pd.Series({"CP1": 1_000.0})
