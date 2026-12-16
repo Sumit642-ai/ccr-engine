@@ -57,15 +57,16 @@ SECTOR_CSA_WEIGHTS: dict[str, dict[str, float]] = {
     "mid corporate":   {"zero_threshold": 0.00, "threshold": 0.25, "none": 0.75},
 }
 
-# A pool of credible-sounding names so the book has texture. All fictional.
+# A pool of OBVIOUSLY FICTIONAL names so the book has texture without any resemblance to
+# real companies. ABC Steel is kept (hand-chosen anchor for the single-vs-multi-CP check).
 CP_NAME_POOL: tuple[str, ...] = (
-    "ABC Steel", "Bharat Textiles", "Deccan Cements", "Eastern Power", "Fortis Shipping",
-    "Garnet Minerals", "Himalayan Autos", "Indus Pharma", "Jalaram Logistics", "Konkan Energy",
-    "Lumbini Paper", "Meghna Chemicals", "Narmada Infra", "Orion Realty", "Palash Agro",
-    "Quartz Electronics", "Rohini Hotels", "Saraswati Dairies", "Tungabhadra Foods",
-    "Udupi Marine", "Vindhya Capital", "Yamuna Distillers", "Zuari Trading",
-    "Alpha Finance Bank", "Bay of Bengal Bank", "Coromandel Credit", "Dakshin NBFC",
-    "Eucalyptus Lending",
+    "ABC Steel", "Vexora Bank", "Wyntari Shipping", "Qorbit NBFC", "Krellix Realty",
+    "Jundor Power", "Plixor Agro", "Trenbar Bank", "Yorellix Foods", "Umbron Marine",
+    "Zephyra Trading", "Alphard Capital", "Crispol Credit", "Lyntra Paper",
+    "Jorwell Logistics", "Indrax Pharma", "Brintax Textiles", "Qorvix Electronics",
+    "Himbra Autos", "Rhomul Hotels", "Blixor Metals", "Drenval Chemicals",
+    "Oryllix Energy", "Penthar Dairies", "Skorvan Minerals", "Ulthera Infra",
+    "Zylphon Credit", "Marvex Logistics",
 )
 
 

@@ -66,13 +66,14 @@ A zero-threshold daily VM CSA takes a counterparty's CVA down to roughly 7 % of 
 trades would cost uncollateralised. The 5 banks with daily VM contribute 4 % of the book's CVA
 despite holding 30 % of the trades.
 
-**Top-5 CVA contributors** (each one's share of total book CVA): Lumbini Paper (21 %, BBB, no
-CSA), Bharat Textiles (18 %, A, no CSA), Rohini Hotels (13 %, BBB, no CSA), Indus Pharma (10 %,
+**Top-5 CVA contributors** (each one's share of total book CVA): Lyntra Paper (21 %, BBB, no
+CSA), Brintax Textiles (18 %, A, no CSA), Rhomul Hotels (13 %, BBB, no CSA), Indrax Pharma (10 %,
 BBB, threshold CSA), ABC Steel (9 %, BBB, threshold CSA). **CVA is driven by rating, CSA and
 trade direction — in that order**: the two biggest numbers are BBB/A names with no CSA; the next
-three carry a CSA but either have a lot of 10y pay-fixed risk (ABC Steel) or large notional. No
-bank makes the top 5 even though banks hold 30 % of the trades, because daily VM wipes out the
-exposure.
+three carry a CSA but either have a lot of 10y pay-fixed risk (ABC Steel's T3 is a 75 cr 10y swap
+on which the bank pays fixed, so the bank's exposure grows when rates rise) or large notional.
+No bank makes the top 5 even though banks hold 30 % of the trades, because daily VM wipes out the
+exposure. All counterparty names are invented.
 
 ### Why Hull-White
 

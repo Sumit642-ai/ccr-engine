@@ -19,9 +19,12 @@ import streamlit as st
 
 from src import config
 from src.book import BOOK_DIR, csa_for, load_book, trades_dict_for
-from src.config import CRORE, PLACEHOLDER, SimulationConfig
+from src.config import CRORE, MPOR_YEARS, PLACEHOLDER, SimulationConfig
 from src.engine import WWR_GRID, _patched_trades, compute_metrics, run_simulation, run_simulation_for_trades
+from src.incremental import (allocate_cva_marginal, cva_charge_bp, incremental_cva, standalone_cva)
 from src.portfolio import by_rating, by_sector, run_bank_book, top_cva_contributors
+from src.rate_model import build_rate_model
+from src.simulate import simulate_all
 
 # ---------------------------------------------------------------- page config
 st.set_page_config(page_title="CCR Engine: ABC Steel", layout="wide",
@@ -124,9 +127,10 @@ with st.sidebar:
     st.caption(f"Defaults: **{DEFAULTS['source']}**"
                + (f" ({DEFAULTS.get('calibration_date', '?')})" if DEFAULTS["source"] == "calibrated" else ""))
 
-    page = st.radio("Page", ["Single counterparty", "Bank book"], key="page",
+    page = st.radio("Page", ["Single counterparty", "Bank book", "Pre-deal pricing"], key="page",
                     help="Single CP: drill into one counterparty's exposure and CVA. "
-                         "Bank book: 20 CPs / ~300 trades in aggregate (SYNTHETIC book).")
+                         "Bank book: 20 CPs / ~300 trades in aggregate (SYNTHETIC book). "
+                         "Pre-deal pricing: incremental CVA for a hypothetical new trade.")
 
     if BOOK is not None:
         cp_options = ["ABC Steel (original)"] + [
@@ -189,6 +193,132 @@ with st.sidebar:
 
 # ---------------------------------------------------------------- compute
 params = {k: DEFAULTS.get(k, PLACEHOLDER[k]) for k in ("r0", "a", "b", "sigma", "spot", "sigma_fx", "rho")}
+
+
+# =========================================================================================
+# PAGE: Pre-deal pricing  (incremental CVA for a hypothetical new trade)
+# =========================================================================================
+@st.cache_resource(show_spinner="Simulating paths for pre-deal pricing ...")
+def _cached_full_sim(n_paths: int, seed: int, rate_model: str) -> dict:
+    """One full simulation shared across every pre-deal quote in this session."""
+    from dataclasses import replace
+    cfg_pd = replace(SimulationConfig(), rate_model=rate_model, n_paths=n_paths, seed=seed)
+    return {"sim": simulate_all(cfg_pd, mpor=MPOR_YEARS), "cfg": cfg_pd}
+
+
+if page == "Pre-deal pricing":
+    st.title("CCR Engine: Pre-deal pricing")
+    st.markdown("Price the credit cost of a HYPOTHETICAL new trade against a counterparty's existing "
+                "netting set. Incremental CVA uses the same simulated paths as the base book "
+                "(common random numbers), so the number is stable at low path counts.")
+    if BOOK is None:
+        st.error("No book found at data/book/. Run `python -m scripts.generate_book --seed 7`.")
+        st.stop()
+
+    cp_list = BOOK["counterparties"]
+    cp_pd = st.selectbox("Counterparty", [f"{r['cp_id']} - {r['name']} ({r['sector']}, {r['rating']})"
+                                            for _, r in cp_list.iterrows()], key="cp_pd")
+    cp_pd_id = cp_pd.split(" - ")[0]
+    meta = cp_list.set_index("cp_id").loc[cp_pd_id]
+    csa_pd = csa_for(cp_pd_id, BOOK["csas"])
+    spread_pd = float(meta["credit_spread_bp"]) / 10_000.0
+    lgd_pd = 1.0 - float(meta["recovery"])
+    trades_pd = trades_dict_for(cp_pd_id, BOOK["trades"])
+    st.caption(f"Existing netting set: **{len(trades_pd)} trades**, CSA = **{csa_pd['kind']}**, "
+               f"credit spread = **{int(round(spread_pd * 1e4))} bp**, LGD = **{lgd_pd:.0%}**")
+
+    st.subheader("New trade")
+    tcol1, tcol2 = st.columns(2)
+    with tcol1:
+        new_type = st.radio("Type", ["IRS", "FXFWD"], horizontal=True, key="pd_new_type")
+    with tcol2:
+        maturity_pd = st.number_input("Maturity (years)", 0.08, 15.0, 5.0, 0.5, key="pd_mat")
+
+    if new_type == "IRS":
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            notional_cr = st.number_input("Notional (crore)", 1.0, 1000.0, 50.0, 5.0, key="pd_not_cr")
+        with c2:
+            side_pay_fixed = st.radio("Side", ["pay fixed", "receive fixed"], horizontal=True,
+                                       key="pd_side") == "pay fixed"
+        with c3:
+            # Default = today's par at that maturity
+            from dataclasses import replace
+            _cfg_q = replace(SimulationConfig(), rate_model=rate_model)
+            _par = build_rate_model(_cfg_q).par_rate(maturity_pd, freq=2) * 100
+            fixed_rate_pct = st.number_input("Fixed rate (%)", 0.0, 20.0, float(round(_par, 4)), 0.05,
+                                              key="pd_rate")
+        new_trade = {"type": "IRS", "notional": notional_cr * CRORE, "fixed_rate": fixed_rate_pct / 100.0,
+                     "maturity": float(maturity_pd), "pay_fixed": bool(side_pay_fixed), "freq": 2}
+    else:
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            notional_usd_mn = st.number_input("Notional (USD mn)", 0.5, 500.0, 10.0, 1.0, key="pd_usd_mn")
+        with c2:
+            side_buy_usd = st.radio("Side", ["buy USD", "sell USD"], horizontal=True,
+                                     key="pd_fx_side") == "buy USD"
+        with c3:
+            import math as _m
+            from dataclasses import replace
+            _cfg_q = replace(SimulationConfig(), rate_model=rate_model)
+            _mdl = build_rate_model(_cfg_q)
+            _pinr = float(_mdl.zcb(_mdl.r0, 0.0, maturity_pd))
+            _fair = _cfg_q.spot * _m.exp(-_cfg_q.r_usd * maturity_pd) / _pinr
+            strike_pd = st.number_input("Strike (INR per USD)", 50.0, 200.0, float(round(_fair, 2)),
+                                         0.1, key="pd_strike")
+        new_trade = {"type": "FXFWD", "notional_usd": notional_usd_mn * 1e6, "strike": float(strike_pd),
+                     "maturity": float(maturity_pd), "buy_usd": bool(side_buy_usd)}
+
+    # Run the quote
+    bundle = _cached_full_sim(int(n_paths), int(seed), rate_model)
+    sim_pd, cfg_pd = bundle["sim"], bundle["cfg"]
+    with st.spinner("Pricing CVA ..."):
+        quote = cva_charge_bp(trades_pd, new_trade, sim_pd, cfg_pd, csa_pd, spread_pd, lgd_pd)
+        alloc_base = allocate_cva_marginal(trades_pd, sim_pd, cfg_pd, csa_pd, spread_pd, lgd_pd)
+
+    # KPI tiles
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Standalone CVA", f"{quote['standalone'] / CRORE:.4f} cr",
+              help="What the new trade would cost if the CP had nothing else with us.")
+    k2.metric("Incremental CVA", f"{quote['incremental'] / CRORE:.4f} cr",
+              help="CVA(book + new) - CVA(book), same paths (common random numbers).")
+    k3.metric("Netting benefit", f"{quote['netting_benefit'] / CRORE:.4f} cr",
+              help="Standalone - incremental. Positive = the new trade is partly offset by the book.")
+    unit = "bp/yr running" if quote["charge_bp_kind"] == "running" else "bp upfront"
+    k4.metric("CVA charge", f"{quote['charge_bp']:+.2f} {unit}",
+              help="For an IRS: incremental CVA / annuity. For FX: incremental CVA / (N_usd x S0 x exp(-r_usd T)).")
+
+    st.caption(f"Base netting-set CVA = **{quote['base'] / CRORE:.4f} cr**. "
+               f"With-new CVA = **{quote['with_new'] / CRORE:.4f} cr**.")
+
+    st.subheader(f"Trade-level CVA allocation ({meta['name']}, existing book)")
+    st.caption("Euler-style marginal allocation of the netting-set CVA. The pieces sum exactly to the "
+               "base CVA shown above; a negative allocation means that trade hedges the book.")
+    import pandas as _pd
+    rows = []
+    total_alloc = sum(alloc_base.values())
+    for tid, c in sorted(alloc_base.items(), key=lambda x: -x[1]):
+        rows.append({"Trade": tid, "CVA (cr)": c / CRORE,
+                      "Share": c / total_alloc if total_alloc != 0 else 0.0})
+    df_alloc = _pd.DataFrame(rows).set_index("Trade")
+    df_alloc["Share"] = df_alloc["Share"].map("{:+.1%}".format)
+    st.dataframe(df_alloc.style.format({"CVA (cr)": "{:+.5f}"}), use_container_width=True)
+
+    with st.expander("How this is priced"):
+        st.markdown("""
+- **Common random numbers**. We run ONE market simulation and use it for both CVA(book) and
+  CVA(book + new). The difference is a path-by-path cancellation, so the incremental number is
+  stable at low path counts (far smaller Monte Carlo noise than either CVA on its own).
+- **Standalone CVA**. The new trade, alone, on the same paths and CSA.
+- **Netting benefit**. Standalone - incremental. Positive = the trade offsets what we already hold.
+- **Charge in bp/yr**. For an IRS: incremental CVA / (notional x annuity), i.e. the running spread
+  (in basis points) the bank must add to or take off the swap rate to pay for the extra credit risk.
+  For an FX forward: a one-off charge quoted in bp of (N_usd x S0 x exp(-r_usd T)).
+- **Trade-level allocation**. Euler split of the existing netting-set CVA: on exposed dates each
+  trade gets its own value minus an equal share of posted collateral. The pieces sum EXACTLY to the
+  netting-set CVA shown above.
+        """.strip())
+    st.stop()
 
 
 # =========================================================================================
