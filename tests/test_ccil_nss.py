@@ -54,10 +54,22 @@ def test_missing_fields_raises(tmp_path):
         load_ccil_nss(p)
 
 
-def test_annual_compounding_raises_until_implemented(tmp_path):
+def test_annual_compounding_converts_to_continuous(tmp_path):
+    """y_cont = ln(1 + y_ann): bond prices must equal (1 + y_ann(T))^{-T} at any test tenor."""
     p = _write(tmp_path / "ann.json", {"compounding": "annual"})
-    with pytest.raises(NotImplementedError):
-        load_ccil_nss(p)
+    curve_cont = load_ccil_nss(p)
+    # What the original annual NSS said y_ann is
+    from src.curve import NSSParams, nss_yield
+    scale = 1 / 100.0
+    betas_ann = NSSParams(beta0=SAMPLE["beta0"] * scale, beta1=SAMPLE["beta1"] * scale,
+                          beta2=SAMPLE["beta2"] * scale, beta3=SAMPLE["beta3"] * scale,
+                          tau1=SAMPLE["tau1"], tau2=SAMPLE["tau2"])
+    for T in [0.5, 1.0, 3.0, 7.0, 10.0]:
+        y_ann = float(nss_yield(T, betas_ann))
+        P_expected = (1.0 + y_ann) ** (-T)
+        assert float(curve_cont.P(T)) == pytest.approx(P_expected, abs=1e-5)
+    # Refit error at the dense grid is small (same precision as the standard build_curve path)
+    assert curve_cont.max_error_bp() < 1.0
 
 
 def test_default_curve_prefers_ccil_over_csv(tmp_path):

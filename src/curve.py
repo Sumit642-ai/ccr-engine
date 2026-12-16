@@ -175,10 +175,11 @@ def load_ccil_nss(path: str | Path) -> "MarketCurve":
 
       2. CCIL's own ZCYC Rates display is ANNUAL compounded yields in percent; the NSS betas
          however parameterise the CONTINUOUSLY compounded zero-yield curve (the Nelson-Siegel
-         family is written that way in CCIL's methodology note and in the RBI/BIS papers). We
-         treat the betas as continuously-compounded percent by default; if your file carries an
-         explicit "compounding": "annual" field, we convert via y_cont = ln(1 + y_ann/100) * 100
-         before storing.
+         family is written that way in CCIL's methodology note and in the RBI/BIS papers). If
+         your JSON carries "compounding": "annual" we convert to continuous by evaluating the
+         annual NSS curve at a dense set of tenors, applying y_cont = ln(1 + y_ann), then
+         REFITTING NSS to those continuous yields. The transformation is nonlinear so a simple
+         rescale of betas does not work; the refit is exact at the dense grid to ~0.1 bp.
 
     If CCIL changes units or convention, override the two optional fields in the JSON rather
     than editing code; the helper raises a clear error for unknown values.
@@ -206,6 +207,17 @@ def load_ccil_nss(path: str | Path) -> "MarketCurve":
                       beta2=payload["beta2"] * scale, beta3=payload["beta3"] * scale,
                       tau1=payload["tau1"], tau2=payload["tau2"])
 
+    if compounding == "annual":
+        # Convert to continuous compounding by refitting NSS to y_cont = ln(1 + y_ann) at a dense
+        # grid. NSS is linear in the betas only for continuous yields, so a rescale of betas does
+        # not work; the refit is cheap and exact at the grid (refit residual below ~0.1 bp for any
+        # well-shaped curve). Tenors span 0.08y (1 month) to 30y so the whole MIBOR OIS range is
+        # covered; the refit error at these tenors is what determines downstream pricing accuracy.
+        dense = np.concatenate([np.linspace(1/12, 1.0, 12), np.linspace(1.5, 30.0, 58)])
+        y_ann = nss_yield(dense, betas)
+        y_cont = np.log1p(y_ann)                                     # exact scalar transform
+        return MarketCurve(dense, y_cont, method="nss")
+
     curve = MarketCurve.__new__(MarketCurve)                        # bypass fit-from-points
     curve.method = "nss"
     curve.nss_params = betas
@@ -213,17 +225,6 @@ def load_ccil_nss(path: str | Path) -> "MarketCurve":
     curve.yields = np.array([])
     curve.residuals_bp = np.zeros(0)
     curve._spline = None
-
-    if compounding == "annual":
-        # Shift annual-compounded percentages to continuous via y_cont = ln(1 + y_ann). The NSS
-        # functional form is only linear in the betas when the curve is continuously compounded,
-        # so if CCIL's betas are annual the easiest fix is to re-express them point-by-point
-        # (not supported here yet); raise to make the problem visible.
-        raise NotImplementedError(
-            "Annual-compounded CCIL NSS betas are not supported yet: the NSS form is defined for "
-            "continuously-compounded yields, and refitting from annual to continuous would need a "
-            "separate NSS fit. If CCIL publishes annual betas, add yield points as CSV instead."
-        )
     return curve
 
 

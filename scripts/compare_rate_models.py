@@ -24,8 +24,6 @@ N_PATHS = 4000
 
 
 def _run(model_name: str) -> dict:
-    import os
-    os.environ["CCR_ALLOW_DEMO_CURVE"] = "1"                         # dev; remove once real CSV is added
     sim_cfg = SimulationConfig(n_paths=N_PATHS, rate_model=model_name)
     sim = run_simulation(SCENARIO, r0=sim_cfg.r0, a=sim_cfg.a, b=sim_cfg.b, sigma=sim_cfg.sigma,
                          spot=sim_cfg.spot, sigma_fx=sim_cfg.sigma_fx, r_usd=sim_cfg.r_usd,
@@ -93,7 +91,9 @@ def _curve_banner(curve, data_dir: Path) -> None:
 
 def main() -> None:
     from src import config as _cfg
-    curve = default_curve(demo=True)                                  # dev run; prod uses real CSV
+    # No implicit demo fallback: default_curve() refuses demo files unless CCR_ALLOW_DEMO_CURVE=1.
+    # Run this script after dropping in data/ccil_nss_YYYYMMDD.json, or set that env var for a dev run.
+    curve = default_curve()
     y10_market = float(curve.yield_at(10.0)) * 100
     _curve_banner(curve, _cfg.DATA_DIR)
     print("Per-swap reconciliation (at_market, PV = N * A * spread_sign):")
