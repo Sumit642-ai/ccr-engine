@@ -20,6 +20,8 @@ import streamlit as st
 from src import config
 from src.book import BOOK_DIR, csa_for, load_book, trades_dict_for
 from src.config import CRORE, MPOR_YEARS, PLACEHOLDER, SimulationConfig
+from src.backtest import run_backtests, summary_table
+from src.calibrate import find_csv, load_tbill, load_usdinr
 from src.engine import WWR_GRID, _patched_trades, compute_metrics, run_simulation, run_simulation_for_trades
 from src.incremental import (allocate_cva_marginal, cva_charge_bp, incremental_cva, standalone_cva)
 from src.portfolio import by_rating, by_sector, run_bank_book, top_cva_contributors
@@ -127,10 +129,12 @@ with st.sidebar:
     st.caption(f"Defaults: **{DEFAULTS['source']}**"
                + (f" ({DEFAULTS.get('calibration_date', '?')})" if DEFAULTS["source"] == "calibrated" else ""))
 
-    page = st.radio("Page", ["Single counterparty", "Bank book", "Pre-deal pricing"], key="page",
+    page = st.radio("Page", ["Single counterparty", "Bank book", "Pre-deal pricing",
+                              "Model validation"], key="page",
                     help="Single CP: drill into one counterparty's exposure and CVA. "
                          "Bank book: 20 CPs / ~300 trades in aggregate (SYNTHETIC book). "
-                         "Pre-deal pricing: incremental CVA for a hypothetical new trade.")
+                         "Pre-deal pricing: incremental CVA for a hypothetical new trade. "
+                         "Model validation: rolling-window backtest of the risk factors.")
 
     if BOOK is not None:
         cp_options = ["ABC Steel (original)"] + [
@@ -193,6 +197,141 @@ with st.sidebar:
 
 # ---------------------------------------------------------------- compute
 params = {k: DEFAULTS.get(k, PLACEHOLDER[k]) for k in ("r0", "a", "b", "sigma", "spot", "sigma_fx", "rho")}
+
+
+# =========================================================================================
+# PAGE: Model validation  (rolling-window backtest of the risk factors)
+# =========================================================================================
+@st.cache_resource(show_spinner="Running rolling backtest ...")
+def _cached_backtest(start_iso: str, horizons: tuple[int, ...]) -> dict:
+    """One rolling backtest across every horizon, cached across sessions."""
+    try:
+        rate = load_tbill(find_csv("tbill"))
+        _, fx_daily = load_usdinr(find_csv("usdinr"))
+    except FileNotFoundError:
+        return None
+    res = run_backtests(rate, fx_daily, horizons=horizons, start=start_iso,
+                        include_portfolio=False)
+    return {"results": res, "summary": summary_table(res)}
+
+
+if page == "Model validation":
+    st.title("CCR Engine: Model validation")
+    st.markdown("Rolling-window backtest of the two risk factors driving the engine. At each "
+                "monthly test date the model is **re-calibrated using only data up to that date** "
+                "(no look-ahead), the Vasicek / GBM conditional distribution is formed at horizons "
+                "of 1 / 3 / 6 / 12 months, and the PIT of the realised value is recorded.")
+
+    backtest = _cached_backtest("2015-01-01", (1, 3, 6, 12))
+    if backtest is None:
+        st.error("Market-data CSVs not found under `data/`. Run `python scripts/download_data.py`.")
+        st.stop()
+
+    summary = backtest["summary"]
+    results = backtest["results"]
+
+    st.subheader("Breach-rate table (non-overlap sample — unbiased p-values)")
+    st.caption("Expected breach rate under a correctly specified model: 5 % at the one-sided upper "
+               "95 % PFE. Traffic light = Kupiec POF p-value: green >= 0.10, amber 0.01-0.10, red < 0.01.")
+    disp = summary[["factor", "horizon_m", "n_non_overlap", "breach_rate_non_overlap",
+                    "kupiec_p_non_overlap", "cvm_p_non_overlap", "traffic_light"]].copy()
+    disp.columns = ["Factor", "Horizon (m)", "n", "Breach rate", "Kupiec p", "CvM p", "Light"]
+    emoji = {"green": "🟢 green", "amber": "🟡 amber", "red": "🔴 red", "n/a": "—"}
+    disp["Light"] = disp["Light"].map(emoji)
+    disp["Breach rate"] = disp["Breach rate"].map("{:.1%}".format)
+    disp["Kupiec p"] = disp["Kupiec p"].map("{:.3f}".format)
+    disp["CvM p"] = disp["CvM p"].map("{:.3f}".format)
+    st.dataframe(disp, use_container_width=True)
+
+    st.subheader("PIT histograms (should look flat under a correct model)")
+    pit_cols = st.columns(len(results))
+    for col, (key, r) in zip(pit_cols, results.items()):
+        fig = go.Figure(go.Histogram(x=r.pits, xbins=dict(start=0, end=1, size=0.1),
+                                      marker_color="#2E86DE"))
+        fig.add_hline(y=len(r.pits) / 10, line_dash="dash", line_color="#95A5A6",
+                      annotation_text="uniform", annotation_position="top right")
+        fig.update_layout(title=key, xaxis_title="PIT", yaxis_title="count", height=260,
+                          margin=dict(l=30, r=10, t=30, b=30), showlegend=False)
+        col.plotly_chart(fig, use_container_width=True)
+
+    st.subheader("Realised vs PFE95 forecast band")
+    tab_r, tab_fx = st.tabs(["INR short rate", "USD/INR"])
+    for tab, factor_prefix, y_unit in [(tab_r, "rate", "%"), (tab_fx, "fx", "INR/USD")]:
+        with tab:
+            horizon_pick = st.selectbox(f"Horizon ({factor_prefix})", [1, 3, 6, 12],
+                                         index=2, key=f"bt_horizon_{factor_prefix}")
+            key = f"{factor_prefix}_{horizon_pick}m"
+            r = results[key]
+            fig = go.Figure()
+            scale = 100.0 if factor_prefix == "rate" else 1.0
+            fig.add_trace(go.Scatter(x=r.dates, y=r.forecast_hi * scale, name="PFE95 upper",
+                                      line=dict(color="#95A5A6", dash="dash", width=1)))
+            fig.add_trace(go.Scatter(x=r.dates, y=r.forecast_lo * scale, name="PFE5 lower",
+                                      line=dict(color="#95A5A6", dash="dash", width=1),
+                                      fill="tonexty", fillcolor="rgba(149,165,166,0.1)"))
+            fig.add_trace(go.Scatter(x=r.dates, y=r.forecast_mean * scale, name="forecast mean",
+                                      line=dict(color="#2E86DE", width=1.2)))
+            fig.add_trace(go.Scatter(x=r.dates, y=r.realised * scale, name="realised",
+                                      line=dict(color="#E74C3C", width=1.8)))
+            if r.breaches.any():
+                fig.add_trace(go.Scatter(x=r.dates[r.breaches],
+                                          y=(r.realised * scale)[r.breaches], mode="markers",
+                                          name="breaches", marker=dict(color="#E74C3C", size=9,
+                                                                        symbol="x", line=dict(width=2))))
+            fig.update_layout(title=f"Realised vs PFE95 — {r.name}, {horizon_pick}m horizon",
+                              xaxis_title="test date", yaxis_title=y_unit,
+                              height=380, margin=dict(l=40, r=10, t=50, b=40),
+                              legend=dict(orientation="h", y=1.1))
+            st.plotly_chart(fig, use_container_width=True)
+
+    st.subheader("Overlapping vs non-overlapping")
+    st.caption("Monthly test dates with an h-month horizon share (h - 1) months of future data, so "
+               "consecutive PITs are correlated. Overlap gives tight point estimates but biased "
+               "p-values; non-overlap is honest but smaller.")
+    overlap_disp = summary[["factor", "horizon_m", "n_overlap", "breach_rate_overlap",
+                             "kupiec_p_overlap", "n_non_overlap", "breach_rate_non_overlap",
+                             "kupiec_p_non_overlap"]].copy()
+    overlap_disp.columns = ["Factor", "Horizon (m)", "n overlap", "Breach rate (overlap)",
+                            "Kupiec p (overlap)", "n non-ovlap", "Breach rate (non-ovlap)",
+                            "Kupiec p (non-ovlap)"]
+    for c in ("Breach rate (overlap)", "Breach rate (non-ovlap)"):
+        overlap_disp[c] = overlap_disp[c].map("{:.1%}".format)
+    for c in ("Kupiec p (overlap)", "Kupiec p (non-ovlap)"):
+        overlap_disp[c] = overlap_disp[c].map("{:.3f}".format)
+    st.dataframe(overlap_disp, use_container_width=True)
+
+    with st.expander("How this backtest works"):
+        st.markdown("""
+- At each monthly test date `d` from 2015 onwards we RE-CALIBRATE the risk-factor model using
+  **only data with index <= d** (no look-ahead; enforced by a dedicated unit test).
+- **INR short rate.** Vasicek `r(d+h) | r(d)` is Normal with closed-form mean and variance.
+  PIT = `Phi((r_real - mean) / sd)`; breach = `r_real > mean + 1.645 sd` (one-sided upper 95 %).
+- **USD/INR.** GBM `log S(d+h) | log S(d)` is Normal with drift `r_d - r_USD` and variance
+  `sigma_fx^2 h`. Same PIT formula on log prices.
+- **Kupiec POF.** Likelihood-ratio test under H_0 that the breach rate equals 5 %.
+- **Cramer-von Mises.** Distribution test: PITs should be Uniform(0,1) under a correct model.
+  More powerful than Kupiec for detecting fat tails, which can shift breaches to the OPPOSITE
+  tail from the one tested.
+- **Traffic light.** Three-zone verdict based on the Kupiec p-value (green/amber/red).
+- **Overlap handling.** We report both samples; the primary traffic light uses NON-OVERLAP.
+        """.strip())
+
+    with st.expander("Validator-style read of these numbers"):
+        st.markdown("""
+- The **1-month rate** horizon amber-lights because fitted sigma includes historical outliers
+  (demonetisation, COVID), so the forecast band is too wide for the quiet months and too narrow
+  for the loud ones. A validator would recommend either (a) a GARCH vol or (b) a jump-diffusion
+  short-rate model.
+- The **FX 1m and 3m** horizons tend to pass at Kupiec but fail CvM: the GBM model misses the
+  modest positive drift in USD/INR, so PIT mass piles up above 0.5.
+- At **6m and 12m** on both factors the model is generally fine on these data. The sample is
+  small (~10-23 non-overlap obs), so wide confidence bands hide real mis-specification; a validator
+  would ask for a longer history (pre-2011) to tighten these.
+- **Limitation (L2 portfolio).** The portfolio backtest (optional, off by default) approximates
+  the INR curve at `d+h` as flat at that date's short rate, which bundles curve-shape error into
+  the risk-factor model's residual. A full test needs a multi-factor curve under HJM/LMM.
+        """.strip())
+    st.stop()
 
 
 # =========================================================================================

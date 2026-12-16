@@ -75,6 +75,62 @@ on which the bank pays fixed, so the bank's exposure grows when rates rise) or l
 No bank makes the top 5 even though banks hold 30 % of the trades, because daily VM wipes out the
 exposure. All counterparty names are invented.
 
+### Model validation (Upgrade 4)
+
+`src/backtest.py` runs a **rolling, no-look-ahead backtest** of the two risk-factor models
+(Vasicek rates, GBM USD/INR) across horizons 1 / 3 / 6 / 12 months. At every monthly test
+date the model is re-calibrated using only data up to that date; the closed-form conditional
+distribution is formed; the PIT of the realised value and whether the realised value breached
+the one-sided upper 95 % band are recorded. Metrics: **Kupiec POF** breach-rate test,
+**Cramér-von Mises** uniformity of PITs, and a three-zone **traffic light** on the Kupiec
+p-value.
+
+Monthly tests with an h-month horizon overlap in (h − 1) months, so consecutive PITs are
+correlated. The traffic light uses the **non-overlapping** subsample (every h-th date) for an
+honest p-value; the overlapping stats are shown alongside for context.
+
+Headline (2015-01 to 2026-10 rolling, non-overlap):
+
+| Factor | h (m) | n  | Breach rate | Kupiec p | CvM p | Light |
+|---|---|---|---|---|---|---|
+| INR rate (Vasicek) | 1 | 141 | 1.4 % | 0.022 | 0.000 | 🟡 amber |
+| INR rate (Vasicek) | 3 |  47 | 2.1 % | 0.310 | 0.011 | 🟢 green |
+| INR rate (Vasicek) | 6 |  23 | 4.3 % | 0.883 | 0.051 | 🟢 green |
+| INR rate (Vasicek) | 12 | 11 | 9.1 % | 0.574 | 0.059 | 🟢 green |
+| USD/INR (GBM) | 1 | 121 | 3.3 % | 0.363 | 0.015 | 🟢 green |
+| USD/INR (GBM) | 3 |  40 | 7.5 % | 0.498 | 0.241 | 🟢 green |
+| USD/INR (GBM) | 6 |  20 | 5.0 % | 1.000 | 0.221 | 🟢 green |
+| USD/INR (GBM) | 12 | 10 | 0.0 % | 0.311 | 0.167 | 🟢 green |
+
+**What this says — in plain English.**
+
+- **Rate 1m amber.** Only 1.4 % breaches against an expected 5 %, so the band is TOO WIDE at
+  short horizons, and the CvM test strongly rejects (p ≈ 0): the PITs pile up in the middle.
+  The cause is well known: OLS absorbs rare large moves (demonetisation Nov 2016, the COVID
+  shock Mar 2020) into a single `sigma` estimate, so the forecast band is wide in quiet months
+  and still narrow in loud ones. A validator would recommend a **GARCH** vol or a
+  **jump-diffusion** short rate.
+- **Rate 3m shows the same pattern more weakly.** Kupiec passes but CvM flags.
+- **Rate 6m and 12m pass**, but n = 23 / 11 non-overlap obs — the confidence band is wide, so
+  "pass" here means "nothing obvious was caught", not "the model is correct". A validator would
+  ask for pre-2011 rate data to raise the test's power.
+- **USD/INR 1-3m: green on Kupiec, weaker on CvM.** The GBM drift `r_INR − r_USD` is close to
+  the realised USD/INR drift on average; residual non-uniformity suggests the real-world drift
+  is a touch higher than CIP for this sample (INR depreciation).
+- **FX 12m shows 0 breaches / 10 obs** — low power; the model is not disproved, but with n = 10
+  the test cannot distinguish a correctly-sized band from one twice as wide.
+
+**What the model passes, where it fails, who it hurts.** The engine is used for EE/PFE/CVA at
+exposure horizons of ~1 y; those forecasts live or die on the 6-12m tail of the factor models,
+not the 1m. The backtest is reassuring there. The 1m amber light is a **model-validation
+finding**, not a trading-day failure of the engine itself — it would matter for a short-horizon
+one-day VaR but has little impact on the credit-exposure numbers this project produces.
+
+A **Level 2 portfolio backtest** (static ABC Steel book revalued at d and d+h under a flat-r
+Vasicek curve) is implemented in `rolling_portfolio_backtest` but is off by default because the
+flat-curve approximation folds term-structure error into the model residual. It is a useful
+smoke test; it is not a substitute for a multi-factor curve backtest.
+
 ### Why Hull-White
 
 Vasicek's calibrated `b` is 5.76 % — a historical long-run average of the Indian 3-month rate.
