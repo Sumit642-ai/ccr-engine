@@ -10,7 +10,7 @@ EPE), CVA (independent, β-dial WWR, **CIR++ stochastic-intensity WWR** since Up
 Basel SA-CCR EAD (CRE52), and BA-CVA / SA-CVA capital (MAR50). Shipped as a Streamlit
 dashboard.
 
-- **Live app:** _coming soon_ (replace with the Streamlit Community Cloud URL after deploy).
+- **Live app:** https://ccr-engine.streamlit.app/
 - **Model document:** [`docs/model_document.pdf`](docs/model_document.pdf) (also as
   [Markdown](docs/model_document.md)) — 12-page methodology, testing, limitations, and
   Basel references.
@@ -34,8 +34,6 @@ dashboard.
       X --> A
       K --> A
   ```
-- **Screenshots** (fill after deploy): place PNGs under `docs/` — `overview.png`,
-  `single_cp.png`, `bank_book.png`, `cva_capital.png`.
 
 ## Headline results
 
@@ -288,7 +286,7 @@ not redistribute it; only the derived calibrated JSON is committed).
    - Leave the URL as the auto-suggested one or pick a custom slug.
 5. **Click Deploy.** First build takes about 2 minutes while Streamlit resolves `requirements.txt`.
    Subsequent reruns on push are faster.
-6. **Paste the live URL back into this README** at the top (replace _coming soon_).
+6. **Add your live URL** to the top of your fork's README.
 
 The deployed app reads `data/calibrated_params.json` straight from the repo — no secrets or env
 vars need setting. `yfinance`, `pytest`, and the notebooks live in `requirements-dev.txt` and are

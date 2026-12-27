@@ -1,1 +1,6 @@
-Add a dashboard screenshot here as docs/dashboard.png after first deploy.
+# Documents
+
+- [Model document (PDF)](model_document.pdf)
+- [Model document (Markdown)](model_document.md)
+
+Live dashboard: https://ccr-engine.streamlit.app/
